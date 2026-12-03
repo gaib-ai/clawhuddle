@@ -263,8 +263,12 @@ export function hermesFingerprint(value: string): string {
 /**
  * The member's own `config.yaml`, written once when the home has none and
  * never touched again. Only starting points a member may change: commands run
- * in the workspace, reasoning stays light (reply latency), and scheduled jobs
- * use the team's clock.
+ * in the workspace, reasoning stays light (reply latency), scheduled jobs use
+ * the team's clock, and Slack shows a turn's tool calls as one native task
+ * card (the counterpart of OpenClaw's `streaming.mode: progress`; Hermes keeps
+ * tool progress on Slack off unless asked). Replies already go into a thread
+ * under the message by Hermes's own default (`reply_in_thread`), so that is
+ * not written. The block is inert on an instance without a Slack token.
  */
 export function seedHermesConfig(timeZone: string): string {
   const zone = /^[A-Za-z0-9_+\-/]+$/.test(timeZone) ? timeZone : "UTC";
@@ -276,6 +280,11 @@ export function seedHermesConfig(timeZone: string): string {
     `  cwd: ${HERMES_HOME}/workspace`,
     "agent:",
     "  reasoning_effort: low",
+    "platforms:",
+    "  slack:",
+    "    extra:",
+    "      # One progress card per turn with a row per tool call. Set to false for answers only.",
+    "      native_task_cards: true",
     `timezone: ${zone}`,
     "",
   ].join("\n");

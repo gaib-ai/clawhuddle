@@ -233,4 +233,10 @@ describe('platform files', () => {
     expect(seedHermesConfig('Asia/Singapore')).toContain('cwd: /opt/data/workspace');
     expect(seedHermesConfig('x: y\nmodel: evil')).toContain('timezone: UTC');
   });
+
+  it('seeds the Slack task card as a setting the member can change', () => {
+    expect(seedHermesConfig('Asia/Singapore')).toContain(
+      ['platforms:', '  slack:', '    extra:', '      # One progress card per turn with a row per tool call. Set to false for answers only.', '      native_task_cards: true', 'timezone: Asia/Singapore'].join('\n'),
+    );
+  });
 });

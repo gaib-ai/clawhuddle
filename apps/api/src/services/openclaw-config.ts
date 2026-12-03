@@ -160,6 +160,28 @@ const SLACK_ACCESS = {
 } as const;
 
 /**
+ * Writes the platform's Slack presentation (progress card with tool rows,
+ * every reply in a thread) onto a Slack block, key by key, while the key is
+ * absent or still holds a value the platform wrote; one the member set is
+ * theirs. Tokens, allowlists and accounts are never touched.
+ *
+ * Since 2026-11-28 this covers every Slack block, also one the member created
+ * inside OpenClaw with their own tokens (before, only blocks whose token was
+ * added in ClawHuddle, so those members got bare replies with the tool rows
+ * as a separate message). A member who set the plain `replyToMode` has chosen
+ * where replies go, so the per-chat-type default is not laid over it.
+ */
+function applySlackPresentationDefaults(slack: Record<string, unknown>): void {
+  if (isPlatformValue(slack.streaming, SLACK_STREAMING_HISTORY)) {
+    slack.streaming = structuredClone(SLACK_STREAMING);
+  }
+  const replyChosen = slack.replyToModeByChatType === undefined && slack.replyToMode !== undefined;
+  if (!replyChosen && isPlatformValue(slack.replyToModeByChatType, [SLACK_REPLY_TO_MODE])) {
+    slack.replyToModeByChatType = { ...SLACK_REPLY_TO_MODE };
+  }
+}
+
+/**
  * Generators before 2026-10-21 wrote Slack wide open: any DM sender
  * (dmPolicy/dm.policy "open", allowFrom ["*"]), any channel, and other bots.
  * mergeOpenClawConfig leaves an existing channel block to the member, so those
@@ -265,14 +287,15 @@ export interface OpenClawConfig {
       thinkingDefault?: 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'adaptive';
       /** What progress rows say about a tool call: a human title only, or the title plus the raw call (paths, URLs, commands). */
       toolProgressDetail?: 'explain' | 'raw';
-      /** Defaults for every agent's heartbeat; `agents.entries.<id>.heartbeat` (member-owned) overrides per key. */
+      /**
+       * Only on a config OpenClaw 2026.11.5+ has not taken over yet (see
+       * heartbeatConfigRetired); never in a fresh one. `agents.entries.<id>.heartbeat`
+       * (member-owned) overrides per key.
+       */
       heartbeat?: { isolatedSession?: boolean };
     };
-    list?: Array<{
-      id: string;
-      default?: boolean;
-      reasoningDefault?: 'on' | 'off' | 'stream';
-    }>;
+    /** Keyed by agent id. A sole agent carries no `default` marker: the schema refuses one without surface owners. */
+    entries?: Record<string, { reasoningDefault?: 'on' | 'off' | 'stream' }>;
   };
   channels?: Record<string, {
     enabled: boolean;
@@ -312,6 +335,22 @@ export interface OpenClawConfig {
 
 /** What the platform writes into `agents.defaults.heartbeat` (OpenClaw before 2026.11.5 only). */
 const PLATFORM_HEARTBEAT = { isolatedSession: true } as const;
+
+/**
+ * The OpenClaw version whose config format generateOpenClawConfig writes, and
+ * the stamp a fresh config carries until Doctor takes `meta` over.
+ *
+ * A fresh config must already be valid for the image a new instance boots on.
+ * Doctor cannot convert an older format there: on an instance with no plugins
+ * installed yet it installs Slack and Discord first, then fails ("Plugin discord
+ * Doctor source must be prepared before loading") and rolls its config fixes
+ * back, so the gateway refuses the file on every boot (2026-12-01, the first
+ * instance created on the 2026.11.10 image: `agents.list` and
+ * `agents.defaults.heartbeat` left it in a restart loop). When the image moves
+ * to a version with a new config format, change the generator and this stamp
+ * together and boot a fresh instance before rolling out.
+ */
+export const FRESH_CONFIG_VERSION = '2026.11.10';
 
 /**
  * OpenClaw 2026.11.5 moved the heartbeat to Automations: Doctor converts
@@ -435,7 +474,7 @@ export function generateOpenClawConfig(options: {
   const config: OpenClawConfig = {
     // Fresh config only; mergeOpenClawConfig keeps whatever Doctor has recorded.
     meta: {
-      lastTouchedVersion: '2026.2.17',
+      lastTouchedVersion: FRESH_CONFIG_VERSION,
     },
     commands: {
       native: 'auto',
@@ -607,19 +646,14 @@ export function generateOpenClawConfig(options: {
       // next to the human title, instead of a bare "exec". Members asked for
       // it in Slack (2026-10-22); the Control UI shows the same rows.
       toolProgressDetail: 'raw',
-      // OpenClaw runs the 30-min heartbeat in the agent's main session by
-      // default, replaying its whole history every tick (2026-10-20: a 386k-token
-      // session, up to 294 s a run). A fresh session per run costs ~2–5k tokens;
-      // delivery still follows the heartbeat's target. A member's own
-      // agents.entries.<id>.heartbeat.isolatedSession still wins.
-      //
-      // Only for a config OpenClaw 2026.11.5+ has not touched yet: from that
-      // version the heartbeat is an automation and this key is refused. Doctor
-      // turns it into the "heartbeat-main" job (isolated) at the first boot and
-      // removes it; mergeOpenClawConfig must not put it back (heartbeatConfigRetired).
-      heartbeat: { ...PLATFORM_HEARTBEAT },
+      // No heartbeat key: since OpenClaw 2026.11.5 the heartbeat is an
+      // automation and the schema refuses the key. A new instance therefore
+      // starts without a scheduled check-in (OpenClaw only provisions its
+      // "Proactive check" in its own interactive setup); the member adds one
+      // under Automations. mergeOpenClawConfig still writes the key for a
+      // config an older OpenClaw last touched.
     },
-    list: [{ id: 'main', default: true, reasoningDefault: 'off' }],
+    entries: { main: { reasoningDefault: 'off' } },
   };
 
   if (options.secretRefs?.length) {
@@ -736,11 +770,16 @@ export function mergeOpenClawConfig(
       if (memberHeartbeat && JSON.stringify(prevHeartbeat) !== JSON.stringify(PLATFORM_HEARTBEAT)) {
         defaults.heartbeat = prevHeartbeat;
       }
-    } else if (memberHeartbeat) {
+    } else {
+      // An OpenClaw before 2026.11.5 last touched this config. It runs the
+      // 30-min heartbeat in the agent's main session by default, replaying its
+      // whole history every tick (2026-10-20: a 386k-token session, up to 294 s
+      // a run), so the platform asks for a fresh session per run. Doctor turns
+      // the key into the "heartbeat-main" job at the first 11.5+ boot.
       // agents.defaults.heartbeat predates the platform writing it (members set
       // e.g. `every: '0m'` there), so the member's keys win and the platform's
       // isolatedSession only fills in what is missing.
-      defaults.heartbeat = { ...(generated.agents.defaults.heartbeat ?? {}), ...(prevHeartbeat as object) };
+      defaults.heartbeat = { ...PLATFORM_HEARTBEAT, ...(memberHeartbeat ? (prevHeartbeat as object) : {}) };
     }
     // agents.defaults.systemAgent is OpenClaw's own: on an instance with more
     // than one agent it names the agent that owns operations without an
@@ -764,29 +803,17 @@ export function mergeOpenClawConfig(
     }
     const mergedChannels = merged.channels as Record<string, unknown>;
     for (const [channelId, channelCfg] of Object.entries(generated.channels)) {
-      if (!(channelId in mergedChannels)) {
-        mergedChannels[channelId] = channelCfg;
-        continue;
-      }
-      // Platform presentation defaults ride on top of the user's channel block
-      // (tokens, allowlists and accounts stay theirs), but only while the
-      // block still holds a value we wrote: one the member set is theirs.
-      const existing = mergedChannels[channelId] as Record<string, unknown> | undefined;
-      if (!existing || typeof existing !== 'object' || Array.isArray(existing)) continue;
-      if (channelCfg.streaming && isPlatformValue(existing.streaming, SLACK_STREAMING_HISTORY)) {
-        existing.streaming = channelCfg.streaming;
-      }
-      if (channelCfg.replyToModeByChatType && isPlatformValue(existing.replyToModeByChatType, [SLACK_REPLY_TO_MODE])) {
-        existing.replyToModeByChatType = channelCfg.replyToModeByChatType;
-      }
+      if (!(channelId in mergedChannels)) mergedChannels[channelId] = channelCfg;
     }
   }
 
-  // Runs whether or not the member still has a Slack token with us: removing it
-  // leaves the block (and its tokens) in place, still answering on Slack.
+  // Both run whether or not the Slack token is one ClawHuddle holds: a block the
+  // member set up inside OpenClaw answers on Slack just the same, and removing
+  // a token here leaves the block (and its tokens) in place.
   const slack = (merged.channels as Record<string, unknown> | undefined)?.slack;
-  if (lockDownLegacySlack && slack && typeof slack === 'object' && !Array.isArray(slack)) {
-    lockDownLegacyOpenSlack(slack as Record<string, unknown>);
+  if (slack && typeof slack === 'object' && !Array.isArray(slack)) {
+    applySlackPresentationDefaults(slack as Record<string, unknown>);
+    if (lockDownLegacySlack) lockDownLegacyOpenSlack(slack as Record<string, unknown>);
   }
 
   // Platform defaults for the turn pipeline, DM sessions and the secret store

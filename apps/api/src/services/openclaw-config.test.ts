@@ -12,8 +12,21 @@ const base = {
 describe('generateOpenClawConfig (OpenClaw 2026.10.x schema)', () => {
   it('emits no keys the strict schema rejects', () => {
     const cfg = generateOpenClawConfig(base) as unknown as Record<string, any>;
-    expect(cfg.meta).toEqual({ lastTouchedVersion: '2026.2.17' });
+    expect(cfg.meta).toEqual({ lastTouchedVersion: '2026.11.10' });
     expect(cfg.gateway.controlUi).not.toHaveProperty('allowInsecureAuth');
+  });
+
+  it('writes a fresh config in the format the 2026.11.10 image accepts without Doctor', () => {
+    // Doctor cannot convert an older format on an instance with no plugins yet
+    // (2026-12-01: `agents.list` + `agents.defaults.heartbeat` = restart loop).
+    const cfg = generateOpenClawConfig(base) as unknown as Record<string, any>;
+    expect(cfg.agents).not.toHaveProperty('list');
+    expect(cfg.agents.entries).toEqual({ main: { reasoningDefault: 'off' } });
+    expect(cfg.agents.defaults).not.toHaveProperty('heartbeat');
+    // Still gone after a config write that happens before the first boot.
+    const merged = mergeOpenClawConfig(cfg as Parameters<typeof mergeOpenClawConfig>[0], base) as unknown as Record<string, any>;
+    expect(merged.agents.defaults).not.toHaveProperty('heartbeat');
+    expect(merged.agents.entries).toEqual({ main: { reasoningDefault: 'off' } });
   });
 
   it('declares the model allowlist Doctor would otherwise derive', () => {
@@ -181,6 +194,35 @@ describe('reply latency defaults (2026-10-16)', () => {
     expect(mergeOpenClawConfig(existing as unknown as Parameters<typeof mergeOpenClawConfig>[0], withSlack).channels!.slack!.streaming).toEqual({ mode: 'off' });
   });
 
+  it('gives a Slack block the member set up inside OpenClaw the same presentation', () => {
+    // No Slack token in ClawHuddle: the generator emits no Slack channel at all.
+    const existing = generateOpenClawConfig(base) as unknown as Parameters<typeof mergeOpenClawConfig>[0];
+    (existing as { channels?: Record<string, unknown> }).channels = {
+      slack: { enabled: true, mode: 'socket', botToken: 'xoxb-own', appToken: 'xapp-own', dmPolicy: 'pairing', allowFrom: ['U1'] },
+    };
+    const slack = mergeOpenClawConfig(existing, base).channels!.slack! as Record<string, unknown>;
+    expect(slack.streaming).toEqual({ mode: 'progress', progress: { toolProgress: true, commandText: 'raw' } });
+    expect(slack.replyToModeByChatType).toEqual({ direct: 'all', group: 'all', channel: 'all' });
+    expect(slack).toMatchObject({ botToken: 'xoxb-own', appToken: 'xapp-own', dmPolicy: 'pairing', allowFrom: ['U1'] });
+  });
+
+  it('leaves what the member chose on their own Slack block', () => {
+    const existing = generateOpenClawConfig(base) as unknown as Parameters<typeof mergeOpenClawConfig>[0];
+    const channels: Record<string, Record<string, unknown>> = {
+      slack: { enabled: true, botToken: 'xoxb-own', streaming: { mode: 'off' }, replyToMode: 'off' },
+    };
+    (existing as { channels?: unknown }).channels = channels;
+    const slack = mergeOpenClawConfig(existing, base).channels!.slack! as Record<string, unknown>;
+    expect(slack.streaming).toEqual({ mode: 'off' });
+    expect(slack.replyToMode).toBe('off');
+    expect(slack).not.toHaveProperty('replyToModeByChatType');
+  });
+
+  it('adds no Slack block where the member has none', () => {
+    const existing = generateOpenClawConfig(base) as unknown as Parameters<typeof mergeOpenClawConfig>[0];
+    expect(mergeOpenClawConfig(existing, base).channels?.slack).toBeUndefined();
+  });
+
   it('treats the current platform value as ours whatever its key order', () => {
     const existing = generateOpenClawConfig(withSlack);
     existing.channels!.slack!.streaming = { progress: { commandText: 'raw', toolProgress: true }, mode: 'progress' } as never;
@@ -194,10 +236,9 @@ describe('reply latency defaults (2026-10-16)', () => {
     expect(mergeOpenClawConfig(existing as unknown as Parameters<typeof mergeOpenClawConfig>[0], base).agents!.defaults.thinkingDefault).toBe('low');
   });
 
-  it('runs heartbeats in an isolated session by default and keeps a member-set per-agent heartbeat', () => {
-    expect(generateOpenClawConfig(base).agents!.defaults.heartbeat).toEqual({ isolatedSession: true });
+  it('runs heartbeats in an isolated session on a pre-11.5 config and keeps a member-set per-agent heartbeat', () => {
     const existing = generateOpenClawConfig(base) as unknown as Record<string, any>;
-    delete existing.agents.defaults.heartbeat;
+    existing.meta = { lastTouchedVersion: '2026.11.2' };
     existing.agents.entries = { main: { heartbeat: { every: '0m', isolatedSession: false } } };
     const merged = mergeOpenClawConfig(existing as Parameters<typeof mergeOpenClawConfig>[0], base) as unknown as Record<string, any>;
     expect(merged.agents.defaults.heartbeat).toEqual({ isolatedSession: true });
@@ -206,6 +247,7 @@ describe('reply latency defaults (2026-10-16)', () => {
 
   it('keeps a member-set agents.defaults.heartbeat and only adds isolatedSession', () => {
     const existing = generateOpenClawConfig(base) as unknown as Record<string, any>;
+    existing.meta = { lastTouchedVersion: '2026.11.2' };
     existing.agents.defaults.heartbeat = { every: '0m' };
     const merged = mergeOpenClawConfig(existing as Parameters<typeof mergeOpenClawConfig>[0], base) as unknown as Record<string, any>;
     expect(merged.agents.defaults.heartbeat).toEqual({ isolatedSession: true, every: '0m' });
@@ -323,7 +365,7 @@ describe('mergeOpenClawConfig meta handling', () => {
   it('falls back to generated meta when the existing config has none', () => {
     const { meta: _omit, ...rest } = generateOpenClawConfig(base);
     const merged = mergeOpenClawConfig(rest as unknown as Parameters<typeof mergeOpenClawConfig>[0], base);
-    expect(merged.meta).toEqual({ lastTouchedVersion: '2026.2.17' });
+    expect(merged.meta).toEqual({ lastTouchedVersion: '2026.11.10' });
   });
 });
 
