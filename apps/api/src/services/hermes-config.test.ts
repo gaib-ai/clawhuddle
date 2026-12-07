@@ -46,7 +46,7 @@ describe('buildHermesManaged', () => {
         tokenkiosk: {
           base_url: 'https://agent-router.gaib.ai/v1', key_env: 'TOKEN_KIOSK_API_KEY', api_mode: 'chat_completions',
           // What the dashboard's model picker lists: the Home card's pick-list, nothing discovered.
-          models: ['azure/gpt-5.5', 'claude-sonnet-5', 'minimax-m3.1-flash', 'auto'],
+          models: ['openrouter/deepseek/deepseek-v4-flash', 'auto', 'azure/gpt-5.5', 'claude-sonnet-5', 'minimax-m3.1-flash'],
           discover_models: false,
         },
       },
@@ -58,7 +58,7 @@ describe('buildHermesManaged', () => {
   it('also lists an older pin the instance still runs on, so the picker shows the current model', () => {
     const m = buildHermesManaged({ keys: [key('token-kiosk', 'sk-kiosk')], primaryModel: 'tokenkiosk/claude-opus-latest' });
     expect(m.primary).toBe('custom:tokenkiosk/claude-opus-latest');
-    expect((m.config as any).providers.tokenkiosk.models).toEqual(['azure/gpt-5.5', 'claude-sonnet-5', 'minimax-m3.1-flash', 'auto', 'claude-opus-latest']);
+    expect((m.config as any).providers.tokenkiosk.models).toEqual(['openrouter/deepseek/deepseek-v4-flash', 'auto', 'azure/gpt-5.5', 'claude-sonnet-5', 'minimax-m3.1-flash', 'claude-opus-latest']);
   });
 
   it('ignores a model pin whose provider has no key', () => {
@@ -118,12 +118,12 @@ describe('buildHermesManaged', () => {
     const m = buildHermesManaged({
       keys: [key('google', 'AIza-1'), key('token-kiosk', 'sk-kiosk', { default_model: 'tokenkiosk/minimax-m3.1-flash:free' })],
     });
-    expect(m.config).toMatchObject({ fallback_providers: [{ provider: 'custom:tokenkiosk', model: 'azure/gpt-5.5' }] });
+    expect(m.config).toMatchObject({ fallback_providers: [{ provider: 'custom:tokenkiosk', model: 'openrouter/deepseek/deepseek-v4-flash' }] });
     const pinned = buildHermesManaged({
       keys: [key('token-kiosk', 'sk-kiosk', { default_model: 'tokenkiosk/minimax-m3.1-flash:free' })],
       primaryProviderId: 'token-kiosk',
     });
-    expect(pinned.primary).toBe('custom:tokenkiosk/azure/gpt-5.5');
+    expect(pinned.primary).toBe('custom:tokenkiosk/openrouter/deepseek/deepseek-v4-flash');
   });
 
   it('honours a per-key default model', () => {

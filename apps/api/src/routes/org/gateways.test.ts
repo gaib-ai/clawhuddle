@@ -1324,7 +1324,7 @@ describe('Hermes instances', () => {
     expect(config.model).toMatchObject({ provider: 'custom:tokenkiosk', default: 'claude-sonnet-5' });
     expect(config.providers.tokenkiosk).toEqual({
       base_url: 'https://agent-router.gaib.ai/v1', key_env: 'TOKEN_KIOSK_API_KEY', api_mode: 'chat_completions',
-      models: ['azure/gpt-5.5', 'claude-sonnet-5', 'minimax-m3.1-flash', 'auto'], discover_models: false,
+      models: ['openrouter/deepseek/deepseek-v4-flash', 'auto', 'azure/gpt-5.5', 'claude-sonnet-5', 'minimax-m3.1-flash'], discover_models: false,
     });
     expect(JSON.stringify(config)).not.toContain('sk-kiosk-test');
     expect(config.dashboard).toEqual({ trusted_proxies: ['172.20.0.0/16'] });

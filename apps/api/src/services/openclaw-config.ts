@@ -576,6 +576,11 @@ export function generateOpenClawConfig(options: {
         // promotion id `minimax-m3.1-flash:free` (2026-10-21) was retired by the
         // kiosk on 2026-10-30 and now answers 400 UNKNOWN_MODEL.
         { id: 'minimax-m3.1-flash', name: 'MiniMax M3.1 Flash', input: ['text'], cost: { input: 0.15, output: 0.6, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1000000, maxTokens: 8192, compat: kioskCompat },
+        // DeepSeek V4 Flash (the kiosk default since 2026-12-07), by its pinned
+        // OpenRouter id. Catalog: 1M context, 8192 max completion, $0.09/$0.18
+        // per 1M. Checked that day: tool calls and `reasoning_effort` work,
+        // image input is refused ("No endpoints found that support image input").
+        { id: 'openrouter/deepseek/deepseek-v4-flash', name: 'DeepSeek V4 Flash', reasoning: true, input: ['text'], cost: { input: 0.09, output: 0.18, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1048576, maxTokens: 8192, compat: kioskCompat },
         // The kiosk's "Auto Mode (balanced)": each request is graded by
         // difficulty and routed to a model of that tier; the response's `model`
         // stays `auto`. Catalog (2026-12-07): 1M context, 8192 max completion,

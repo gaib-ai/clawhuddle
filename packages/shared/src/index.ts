@@ -522,21 +522,26 @@ export const PROVIDERS: ProviderConfig[] = [
   },
   {
     id: 'token-kiosk', label: 'Token Kiosk', envVar: '', placeholder: 'sk-...',
-    defaultModel: 'tokenkiosk/azure/gpt-5.5',
+    // DeepSeek V4 Flash since 2026-12-07 (was GPT-5.5): the cheap default.
+    defaultModel: 'tokenkiosk/openrouter/deepseek/deepseek-v4-flash',
     hermes: { provider: 'custom:tokenkiosk', envVar: 'TOKEN_KIOSK_API_KEY' },
     // The pick-list is deliberately short (2026-10-30). The generator still
     // declares the kiosk models that were offered before, so a key or instance
     // already pinned to one keeps working.
     models: [
-      { id: 'tokenkiosk/azure/gpt-5.5', label: 'GPT-5.5' },
-      { id: 'tokenkiosk/claude-sonnet-5', label: 'Claude Sonnet 5' },
-      { id: 'tokenkiosk/minimax-m3.1-flash', label: 'MiniMax M3.1 Flash' },
+      {
+        id: 'tokenkiosk/openrouter/deepseek/deepseek-v4-flash', label: 'DeepSeek V4 Flash',
+        description: 'Fast and very cheap. Text only: it cannot read images.',
+      },
       // The kiosk's router (2026-12-07): it grades each request and sends it to
       // a model of matching strength; the answer does not say which one.
       {
         id: 'tokenkiosk/auto', label: 'Auto',
         description: 'Token Kiosk rates how hard each request is and routes it to a matching model. New: still being tried out.',
       },
+      { id: 'tokenkiosk/azure/gpt-5.5', label: 'GPT-5.5' },
+      { id: 'tokenkiosk/claude-sonnet-5', label: 'Claude Sonnet 5' },
+      { id: 'tokenkiosk/minimax-m3.1-flash', label: 'MiniMax M3.1 Flash' },
     ],
     // Still declared by the generator; Sonnet (latest) left the list 2026-11-04.
     retiredModels: [

@@ -87,7 +87,7 @@ describe('default model', () => {
   it('loads every catalog model of the active providers so members can switch inside OpenClaw', () => {
     const defaults = generateOpenClawConfig({ ...base, primaryProviderId: 'google' }).agents!.defaults;
     const loaded = Object.keys(defaults.models);
-    for (const id of ['google/gemini-3.8-flash', 'google/gemini-4-hydrogen', 'google/gemini-4-neon', 'google/gemini-4-argon', 'tokenkiosk/azure/gpt-5.5', 'tokenkiosk/claude-sonnet-5', 'tokenkiosk/minimax-m3.1-flash']) {
+    for (const id of ['google/gemini-3.8-flash', 'google/gemini-4-hydrogen', 'google/gemini-4-neon', 'google/gemini-4-argon', 'tokenkiosk/openrouter/deepseek/deepseek-v4-flash', 'tokenkiosk/auto', 'tokenkiosk/azure/gpt-5.5', 'tokenkiosk/claude-sonnet-5', 'tokenkiosk/minimax-m3.1-flash']) {
       expect(loaded).toContain(id);
     }
     expect(loaded[0]).toBe('google/gemini-3.8-flash');
@@ -95,7 +95,7 @@ describe('default model', () => {
     // Retired models stay declared but not selectable.
     expect(loaded).not.toContain('tokenkiosk/claude-opus-latest');
     // Fallbacks stay one per provider.
-    expect(defaults.model.fallbacks).toEqual(['tokenkiosk/azure/gpt-5.5']);
+    expect(defaults.model.fallbacks).toEqual(['tokenkiosk/openrouter/deepseek/deepseek-v4-flash']);
   });
 
   it('keeps a retired former default on the allowlist: automations and sessions inside OpenClaw still name it', () => {
