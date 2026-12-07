@@ -2,7 +2,7 @@
 
 import { useState, useEffect } from 'react';
 import Link from 'next/link';
-import { PROVIDERS, RUNTIME_FEATURES, providerForModel, runtimeLabel, type Gateway } from '@clawhuddle/shared';
+import { PROVIDERS, RUNTIME_FEATURES, modelDescription, providerForModel, runtimeLabel, type Gateway } from '@clawhuddle/shared';
 import { gatewayUrl, gatewayLabel, gatewayLogin } from '@/lib/gateway-url';
 import { useToast } from '@/components/ui/toast';
 import { useConfirm } from '@/components/ui/confirm-dialog';
@@ -266,6 +266,11 @@ export function GatewayCard({ gateway, orgFetch, onChanged, activeProviders }: P
             ))}
           </select>
         </label>
+        {modelDescription(gateway.primary_model) && (
+          <p className="order-last w-full text-[11px]" style={{ color: 'var(--text-tertiary)' }}>
+            {modelDescription(gateway.primary_model)}
+          </p>
+        )}
         <button
           onClick={remove}
           disabled={!!busy}

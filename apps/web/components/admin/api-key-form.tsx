@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 import { useToast } from '@/components/ui/toast';
-import { PROVIDERS, parseGoogleOAuthClient, type CredentialType, type ModelOption, type SecretStatusEntry, type SecretInjectionState } from '@clawhuddle/shared';
+import { PROVIDERS, modelDescription, parseGoogleOAuthClient, type CredentialType, type ModelOption, type SecretStatusEntry, type SecretInjectionState } from '@clawhuddle/shared';
 import { gatewayLabel } from '@/lib/gateway-url';
 
 type FetchFn = <T>(path: string, options?: RequestInit) => Promise<T>;
@@ -297,6 +297,10 @@ export function ApiKeyForm({ initialKeys, fetchFn, scope = 'org', summary, onMut
                 </span>
               )}
             </div>
+
+            {!isUserScope && models && modelDescription(currentModel) && (
+              <p className="text-xs mb-3" style={{ color: 'var(--text-tertiary)' }}>{modelDescription(currentModel)}</p>
+            )}
 
             {isOAuthClient && (
               <p className="text-xs mb-3" style={{ color: 'var(--text-tertiary)' }}>

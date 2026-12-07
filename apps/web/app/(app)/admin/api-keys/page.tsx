@@ -6,7 +6,7 @@ import { useOrg } from '@/lib/org-context';
 import { useToast } from '@/components/ui/toast';
 import { apiFetch } from '@/lib/api';
 import { useSession } from 'next-auth/react';
-import { PROVIDERS, MODEL_PROVIDERS } from '@clawhuddle/shared';
+import { PROVIDERS, MODEL_PROVIDERS, modelDescription } from '@clawhuddle/shared';
 import { ApiKeyForm, type ApiKeyDisplay } from '@/components/admin/api-key-form';
 import { useSecretStatus } from '@/lib/use-secret-status';
 
@@ -180,6 +180,9 @@ export default function ApiKeysPage() {
             <option key={m.id} value={m.id}>{m.label}</option>
           ))}
         </select>
+        {modelDescription(currentModel) && (
+          <p className="text-xs mt-2" style={{ color: 'var(--text-tertiary)' }}>{modelDescription(currentModel)}</p>
+        )}
       </div>
 
       <div

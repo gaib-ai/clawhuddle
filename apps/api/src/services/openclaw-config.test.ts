@@ -79,6 +79,9 @@ describe('default model', () => {
     expect(defaults.model.fallbacks).toEqual(['google/gemini-3.8-flash']);
     expect(defaults.modelPolicy!.allow).toContain('tokenkiosk/claude-sonnet-5');
     expect(cfg.models!.providers.tokenkiosk!.models!.map((m) => m.id)).toContain('claude-sonnet-5');
+    // The kiosk's router model is offered, declared and allowed like any other.
+    expect(defaults.modelPolicy!.allow).toContain('tokenkiosk/auto');
+    expect(cfg.models!.providers.tokenkiosk!.models!.find((m) => m.id === 'auto')).toMatchObject({ reasoning: true, compat: { maxTokensField: 'max_tokens' } });
   });
 
   it('loads every catalog model of the active providers so members can switch inside OpenClaw', () => {

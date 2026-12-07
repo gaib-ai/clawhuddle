@@ -576,6 +576,13 @@ export function generateOpenClawConfig(options: {
         // promotion id `minimax-m3.1-flash:free` (2026-10-21) was retired by the
         // kiosk on 2026-10-30 and now answers 400 UNKNOWN_MODEL.
         { id: 'minimax-m3.1-flash', name: 'MiniMax M3.1 Flash', input: ['text'], cost: { input: 0.15, output: 0.6, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1000000, maxTokens: 8192, compat: kioskCompat },
+        // The kiosk's "Auto Mode (balanced)": each request is graded by
+        // difficulty and routed to a model of that tier; the response's `model`
+        // stays `auto`. Catalog (2026-12-07): 1M context, 8192 max completion,
+        // $1.50/$6 per 1M (a flat list price, so OpenClaw's cost is an estimate).
+        // Checked the same day: it spends reasoning tokens, takes
+        // `reasoning_effort` and answers about an image.
+        { id: 'auto', name: 'Auto (Token Kiosk)', reasoning: true, input: ['text', 'image'], cost: { input: 1.5, output: 6, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1000000, maxTokens: 8192, compat: kioskCompat },
       ],
     };
   }

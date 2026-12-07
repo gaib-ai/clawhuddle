@@ -420,6 +420,18 @@ export type CredentialType = 'api_key' | 'token' | 'oauth';
 export interface ModelOption {
   id: string;
   label: string;
+  /** One line shown under a model picker while this model is selected. */
+  description?: string;
+}
+
+/** The description of a pick-list model, by its full id (`tokenkiosk/auto`). */
+export function modelDescription(modelId: string | null | undefined): string | undefined {
+  if (!modelId) return undefined;
+  for (const p of PROVIDERS) {
+    const m = p.models?.find((o) => o.id === modelId);
+    if (m) return m.description;
+  }
+  return undefined;
 }
 
 export interface ProviderConfig {
@@ -519,6 +531,12 @@ export const PROVIDERS: ProviderConfig[] = [
       { id: 'tokenkiosk/azure/gpt-5.5', label: 'GPT-5.5' },
       { id: 'tokenkiosk/claude-sonnet-5', label: 'Claude Sonnet 5' },
       { id: 'tokenkiosk/minimax-m3.1-flash', label: 'MiniMax M3.1 Flash' },
+      // The kiosk's router (2026-12-07): it grades each request and sends it to
+      // a model of matching strength; the answer does not say which one.
+      {
+        id: 'tokenkiosk/auto', label: 'Auto',
+        description: 'Token Kiosk rates how hard each request is and routes it to a matching model. New: still being tried out.',
+      },
     ],
     // Still declared by the generator; Sonnet (latest) left the list 2026-11-04.
     retiredModels: [
