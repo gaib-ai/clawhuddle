@@ -21,6 +21,10 @@ const docker = vi.hoisted(() => ({
   started: [] as string[],
   /** Every `exec` Cmd, in order. */
   execs: [] as string[][],
+  /** Stdin payload handed to each `exec`, in step with `execs`. */
+  execStdins: [] as (string | undefined)[],
+  /** What `openclaw secrets store list --json` prints inside the stub container. */
+  secretsJson: '[]',
   /** What `openclaw devices list --json` prints inside the stub container. */
   devicesJson: '{"pending":[],"paired":[]}',
   /** stdout and exit code of the pairing check (`node -e …`); anything but its JSON means unknown. */
@@ -72,11 +76,13 @@ vi.mock('dockerode', () => {
     async inspect() {
       return { State: { Running: true }, NetworkSettings: { Ports: {} }, Image: docker.image };
     }
-    async exec(opts: { Cmd: string[]; User?: string }) {
-      docker.execs.push(opts.Cmd);
+    async exec(opts: { Cmd: string[]; User?: string; AttachStdin?: boolean }) {
+      const idx = docker.execs.push(opts.Cmd) - 1;
       docker.execUsers.push(opts.User);
+      docker.execStdins.push(undefined);
       const helper = opts.Cmd[1] === '/opt/clawhuddle/helper.py' ? docker.helper[opts.Cmd[2]] : undefined;
       const isList = opts.Cmd.slice(0, 3).join(' ') === 'openclaw devices list';
+      const isSecretList = opts.Cmd.slice(0, 4).join(' ') === 'openclaw secrets store list';
       const isCheck = opts.Cmd[0] === 'node' && opts.Cmd.includes('-e');
       const isPairCall = opts.Cmd.slice(0, 4).join(' ') === 'openclaw gateway call device.pair.code';
       const sh = opts.Cmd[0] === 'sh'
@@ -84,6 +90,7 @@ vi.mock('dockerode', () => {
         : undefined;
       const chunks = isList
         ? [frame(2, 'warn: something on stderr\n'), frame(1, docker.devicesJson.slice(0, 10)), frame(1, docker.devicesJson.slice(10))]
+        : isSecretList ? [frame(1, docker.secretsJson)]
         : isCheck ? [frame(1, docker.pendingCheck.stdout)]
         : isPairCall ? [frame(1, docker.pairCall.stdout)]
         : sh !== undefined ? [frame(1, sh)]
@@ -91,6 +98,9 @@ vi.mock('dockerode', () => {
       return {
         start: async () => ({
           resume() {},
+          end(data?: string | Buffer) {
+            if (data !== undefined) docker.execStdins[idx] = Buffer.isBuffer(data) ? data.toString('utf-8') : data;
+          },
           on(event: string, cb: (chunk?: Buffer) => void) {
             if (event === 'data') for (const c of chunks) cb(c);
             if (event === 'end') setTimeout(cb, 0);
@@ -321,7 +331,7 @@ describe('who may touch an instance', () => {
       return JSON.parse(row.value_json).profiles;
     };
     /** What `openclaw models auth paste-api-key` does: reads the key from stdin, saves the profile. */
-    const pasteApiKey = (seen: { mode?: number }) => (cfg: any): number => {
+    const pasteApiKey = (seen: { mode?: number; hostFile?: string; bindRo?: boolean }) => (cfg: any): number => {
       const [, , , , command, provider, profileId, file, agent] = cfg.Entrypoint as string[];
       if (command !== 'paste-api-key') return 2;
       const hostDir = cfg.HostConfig.Binds[0].split(':')[0];
@@ -331,7 +341,11 @@ describe('who may touch an instance', () => {
       // Like the real CLI (AUTH_PROFILE_MIGRATION_REQUIRED): no save while a
       // legacy auth-profiles.json is waiting to be imported.
       if (fs.existsSync(path.join(hostDir, 'agents', 'main', 'agent', 'auth-profiles.json'))) return 1;
-      const hostFile = path.join(hostDir, path.basename(file));
+      const secretBind = (cfg.HostConfig.Binds as string[]).find((b) => b.includes(`:${file}`));
+      if (!secretBind) return 3;
+      const [hostFile, , modeFlag] = secretBind.split(':');
+      seen.hostFile = hostFile;
+      seen.bindRo = modeFlag === 'ro';
       seen.mode = fs.statSync(hostFile).mode & 0o777;
       setStored({ ...stored(), [profileId]: { type: 'api_key', provider, key: fs.readFileSync(hostFile, 'utf-8') } });
       return 0;
@@ -356,7 +370,7 @@ describe('who may touch an instance', () => {
     it('saves the new key offline before the instance boots, without putting it on a command line', async () => {
       vi.spyOn(console, 'log').mockImplementation(() => {});
       setStored({ 'google:manual': { type: 'api_key', provider: 'google', key: 'AIza-old' }, 'tokenkiosk:default': { type: 'api_key', provider: 'tokenkiosk', key: 'sk-kiosk' } });
-      const seen: { mode?: number } = {};
+      const seen: { mode?: number; hostFile?: string; bindRo?: boolean } = {};
       docker.offlineRun = pasteApiKey(seen);
 
       expect((await restart()).statusCode).toBe(200);
@@ -366,9 +380,14 @@ describe('who may touch an instance', () => {
       expect(cfg.name).toBe('clawhuddle-authsave-org-1-user-oth');
       expect(cfg.HostConfig.NetworkMode).toBe('none');
       expect(cfg.Entrypoint.slice(4, 7)).toEqual(['paste-api-key', 'google', 'google:manual']);
+      expect(cfg.Entrypoint[7]).toBe('/run/clawhuddle-auth-secret');
       expect(cfg.Entrypoint[8]).toBe(''); // one agent: no --agent
       expect(JSON.stringify(cfg)).not.toContain('AIza-test');
       expect(seen.mode).toBe(0o600);
+      expect(seen.bindRo).toBe(true);
+      expect(seen.hostFile).toBeDefined();
+      expect(seen.hostFile!.startsWith(dir())).toBe(false);
+      expect(fs.existsSync(seen.hostFile!)).toBe(false);
       expect(stored()['google:manual'].key).toBe('AIza-test');
       expect(stored()['tokenkiosk:default'].key).toBe('sk-kiosk');
       // The throwaway ran and was removed before the instance itself started.
@@ -861,7 +880,11 @@ describe('device pairing', () => {
 
 describe('secret-store status (Notion)', () => {
   // MEMBER still owns slot 1 here; OTHER was removed above.
-  const stateFile = () => path.join(tmpDir, 'data', 'gateways', ORG, MEMBER.id, '.clawhuddle-secrets.json');
+  const stateFile = () => {
+    const p = path.join(tmpDir, 'data', 'gateways', ORG, '.clawhuddle', MEMBER.id, 'secrets.json');
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    return p;
+  };
   // The org-wide list has every instance left by the tests above; look at MEMBER's slot 1.
   const orgStatus = async () => {
     const data = (await app.inject({ method: 'GET', url: `/api/orgs/${ORG}/api-keys/secret-status`, headers: await as(ADMIN) })).json().data;
@@ -884,6 +907,10 @@ describe('secret-store status (Notion)', () => {
     expect(res.statusCode).toBe(201);
     expect((await orgStatus())[0].secrets.notion).toBe('pending');
     expect((await myStatus())[0].secrets.notion).toBe('pending');
+    // Drain background sync triggered by POST /api-keys so it doesn't race the next test's state file writes.
+    const { ensureGatewaySecrets } = await import('../../services/gateway.js');
+    const { getGatewayRow } = await import('../../services/gateway-store.js');
+    await ensureGatewaySecrets(getGatewayRow(ORG, (await mine(MEMBER)).data[0].id));
   });
 
   it('is injected when the recorded fingerprint matches the key, pending when it does not', async () => {
@@ -932,6 +959,10 @@ describe('gog OAuth client (Google Workspace)', () => {
     expect(ok.statusCode).toBe(201);
     expect(ok.json().data.key_masked).toBe('client 123456789012-…');
     expect(JSON.stringify(ok.json())).not.toContain('GOCSPX');
+    // Let the background secret sync triggered by POST /api-keys settle before testing restart.
+    const { ensureGatewaySecrets } = await import('../../services/gateway.js');
+    const { getGatewayRow } = await import('../../services/gateway-store.js');
+    await ensureGatewaySecrets(getGatewayRow(ORG, (await mine(MEMBER)).data[0].id));
   });
 
   it('is not a personal key a member can set', async () => {
@@ -960,23 +991,27 @@ describe('gog OAuth client (Google Workspace)', () => {
     const { ensureGatewaySecrets } = await import('../../services/gateway.js');
     const { getGatewayRow } = await import('../../services/gateway-store.js');
     docker.execs.length = 0;
+    docker.execStdins.length = 0;
     await ensureGatewaySecrets(getGatewayRow(ORG, gw.id));
-    const set = docker.execs.find((c) => c[0] === 'sh' && c[2]?.includes('gog auth credentials set'));
-    expect(set).toEqual(['sh', '-c', expect.stringContaining('. /root/.openclaw/env'), '/root/.openclaw/.clawhuddle-gog-client.tmp.json']);
+    const setIdx = docker.execs.findIndex((c) => c[0] === 'sh' && c[2]?.includes('gog auth credentials set'));
+    expect(setIdx).toBeGreaterThanOrEqual(0);
+    expect(docker.execs[setIdx]).toEqual(['sh', '-c', expect.stringContaining('. /root/.openclaw/env')]);
+    expect(docker.execStdins[setIdx]).toBe(CLIENT);
     expect(docker.execs.flat().join(' ')).not.toContain('GOCSPX');
     expect(fs.existsSync(path.join(dir(), '.clawhuddle-gog-client.tmp.json'))).toBe(false);
     expect(await gogState()).toBe('injected');
 
     // Nothing to do the second time; the password is never regenerated.
     docker.execs.length = 0;
+    docker.execStdins.length = 0;
     await ensureGatewaySecrets(getGatewayRow(ORG, gw.id));
-    expect(docker.execs.some((c) => c[0] === 'sh')).toBe(false);
+    expect(docker.execs.some((c) => c[0] === 'sh' && c[2]?.includes('gog'))).toBe(false);
     await app.inject({ method: 'POST', url: `/api/orgs/${ORG}/gateways/${gw.id}/restart`, headers: await as(MEMBER) });
     expect(envOf(dir())).toBe(env);
   });
 
   it("leaves a member's own gog client alone", async () => {
-    fs.rmSync(path.join(dir(), '.clawhuddle-gog.json'));
+    fs.rmSync(path.join(tmpDir, 'data', 'gateways', ORG, '.clawhuddle', MEMBER.id, 'gog.json'));
     fs.rmSync(path.join(dir(), 'env'));
     fs.mkdirSync(path.join(dir(), 'gog', 'data'), { recursive: true });
     fs.writeFileSync(path.join(dir(), 'gog', 'data', 'credentials.json'), '{"client_id":"theirs"}');
@@ -988,8 +1023,9 @@ describe('gog OAuth client (Google Workspace)', () => {
     const { ensureGatewaySecrets } = await import('../../services/gateway.js');
     const { getGatewayRow } = await import('../../services/gateway-store.js');
     docker.execs.length = 0;
+    docker.execStdins.length = 0;
     await ensureGatewaySecrets(getGatewayRow(ORG, gw.id));
-    expect(docker.execs.some((c) => c[0] === 'sh')).toBe(false);
+    expect(docker.execs.some((c) => c[0] === 'sh' && c[2]?.includes('gog'))).toBe(false);
   });
 
   it("appends to an env file the member already has, keeping their lines", async () => {
@@ -1055,19 +1091,22 @@ describe('Google sign-in from the Home card', () => {
     expect(cmd[2]).toContain('. /root/.openclaw/env');
   });
 
-  it('finishes only with the loopback address Google redirected to, passed through a file', async () => {
+  it('finishes only with the loopback address Google redirected to, passed over stdin', async () => {
     for (const url of ['https://evil.example/?code=c&state=s', 'http://127.0.0.1:4242/oauth2/callback', 'not a url']) {
       expect((await call(MEMBER, 'POST', '/finish', { email: 'member@example.com', url })).statusCode).toBe(400);
     }
     docker.execs.length = 0;
+    docker.execStdins.length = 0;
     const url = 'http://127.0.0.1:42279/oauth2/callback?state=s123&code=4%2Fsecret-code&scope=email';
     const res = await call(MEMBER, 'POST', '/finish', { email: 'member@example.com', url });
     expect(res.statusCode).toBe(200);
     expect(res.json().data.readiness).toBe('ready');
-    const cmd = docker.execs.find((c) => c[2]?.includes('--step=2'))!;
-    expect(cmd.slice(3)).toEqual(['member@example.com', 'gmail,calendar,drive,docs,sheets,slides', '/root/.openclaw/.clawhuddle-google-redirect.tmp']);
+    const cmdIdx = docker.execs.findIndex((c) => c[2]?.includes('--step=2'));
+    const cmd = docker.execs[cmdIdx]!;
+    expect(cmd.slice(3)).toEqual(['member@example.com', 'gmail,calendar,drive,docs,sheets,slides']);
+    expect(docker.execStdins[cmdIdx]).toBe(url);
     // Step 2 must repeat step 1's flags, or gog refuses it as a state mismatch.
-    const flags = (c: string) => c.replace(/--step=\d|--auth-url "\$\(cat "\$2"\)"/g, '').replace(/\s+/g, ' ').trim();
+    const flags = (c: string) => c.replace(/--step=\d|--auth-url "\$\(cat\)"/g, '').replace(/\s+/g, ' ').trim();
     expect(flags(cmd[2])).toBe(flags(startScript));
     expect(docker.execs.flat().join(' ')).not.toContain('secret-code');
     expect(fs.existsSync(path.join(dir(), '.clawhuddle-google-redirect.tmp'))).toBe(false);
@@ -1378,10 +1417,12 @@ describe('Hermes instances', () => {
 
     expect((await call(HERMIT, 'POST', '/finish', { email: 'hermit@example.com', url: 'https://evil.example/?code=c&state=s' })).statusCode).toBe(400);
     docker.execs.length = 0;
+    docker.execStdins.length = 0;
     const url = 'http://localhost:1/?state=s123&code=4%2Fsecret-code&scope=email';
     const finish = await call(HERMIT, 'POST', '/finish', { email: 'hermit@example.com', url });
     expect(finish.statusCode).toBe(200);
-    expect(helperCalls()).toEqual([['google-finish', '/opt/data/.clawhuddle-google-redirect.tmp', 'hermit@example.com']]);
+    expect(helperCalls()).toEqual([['google-finish', '/dev/stdin', 'hermit@example.com']]);
+    expect(docker.execStdins[0]).toBe(url);
     expect(docker.execs.flat().join(' ')).not.toContain('secret-code');
     expect(fs.existsSync(path.join(home(), '.clawhuddle-google-redirect.tmp'))).toBe(false);
 
@@ -1480,5 +1521,218 @@ describe('Hermes instances', () => {
     expect(fs.existsSync(managed())).toBe(false);
     // The OpenClaw instance next to it is untouched.
     expect(fs.existsSync(path.join(tmpDir, 'data', 'gateways', ORG, `${HERMIT.id}-2`, 'openclaw.json'))).toBe(true);
+  });
+});
+
+describe('CWE-59 symlink boundary hardening (vuln-0030, vuln-0033, vuln-0023, vuln-0026, vuln-0035)', () => {
+  const memberDir = () => path.join(tmpDir, 'data', 'gateways', ORG, MEMBER.id);
+  const ownerDir = () => path.join(tmpDir, 'data', 'gateways', ORG, OWNER.id);
+  const memberMetaDir = () => path.join(tmpDir, 'data', 'gateways', ORG, '.clawhuddle', MEMBER.id);
+
+  it('vuln-0030: blocks openclaw.json symlink overwrite of sibling tenant config & global db.sqlite and rolls back PATCH', async () => {
+    const gw = (await mine(MEMBER)).data[0];
+    const originalLabel = gw.label;
+    const victimCfgPath = path.join(ownerDir(), 'openclaw.json');
+    const victimBefore = fs.readFileSync(victimCfgPath, 'utf-8');
+    const dbPath = process.env.DATABASE_PATH!;
+    const dbHeaderBefore = fs.readFileSync(dbPath).subarray(0, 16).toString('utf-8');
+
+    const attackerCfgPath = path.join(memberDir(), 'openclaw.json');
+    const attackerBackup = fs.readFileSync(attackerCfgPath, 'utf-8');
+
+    try {
+      // 1) Cross-tenant symlink attack via PATCH /gateways/:id
+      fs.rmSync(attackerCfgPath);
+      fs.symlinkSync(victimCfgPath, attackerCfgPath);
+      const res1 = await app.inject({
+        method: 'PATCH',
+        url: `/api/orgs/${ORG}/gateways/${gw.id}`,
+        headers: await as(MEMBER),
+        payload: { label: 'should-rollback', primary_provider: 'google' },
+      });
+      expect(res1.statusCode).toBe(400);
+      expect(res1.json().error).toBe('unsafe_gateway_path');
+      // Must NOT leak host paths or API PID in the error message.
+      expect(res1.body).not.toContain(tmpDir);
+      expect(res1.body).not.toContain(String(process.pid));
+      // Victim config is byte-for-byte untouched and DB state was rolled back.
+      expect(fs.readFileSync(victimCfgPath, 'utf-8')).toBe(victimBefore);
+      expect((await mine(MEMBER)).data[0].label).toBe(originalLabel);
+
+      // 2) Global SQLite DB corruption attempt
+      fs.rmSync(attackerCfgPath);
+      fs.symlinkSync(dbPath, attackerCfgPath);
+      const res2 = await app.inject({
+        method: 'PATCH',
+        url: `/api/orgs/${ORG}/gateways/${gw.id}`,
+        headers: await as(MEMBER),
+        payload: { label: 'corrupt-db', primary_provider: 'google' },
+      });
+      expect(res2.statusCode).toBe(400);
+      expect(res2.json().error).toBe('unsafe_gateway_path');
+      expect(fs.readFileSync(dbPath).subarray(0, 16).toString('utf-8')).toBe(dbHeaderBefore);
+
+      // 3) Platform instructions (workspace/.clawhuddle/AGENTS.md) symlink attack
+      fs.rmSync(attackerCfgPath);
+      fs.writeFileSync(attackerCfgPath, attackerBackup);
+      const agentsDir = path.join(memberDir(), 'workspace', '.clawhuddle');
+      fs.mkdirSync(agentsDir, { recursive: true });
+      const agentsMd = path.join(agentsDir, 'AGENTS.md');
+      fs.rmSync(agentsMd, { force: true });
+      fs.symlinkSync(victimCfgPath, agentsMd);
+      const res3 = await app.inject({
+        method: 'PATCH',
+        url: `/api/orgs/${ORG}/gateways/${gw.id}`,
+        headers: await as(MEMBER),
+        payload: { label: 'agents-md-link', primary_provider: 'google' },
+      });
+      expect(res3.statusCode).toBe(400);
+      expect(res3.json().error).toBe('unsafe_gateway_path');
+      expect(fs.readFileSync(victimCfgPath, 'utf-8')).toBe(victimBefore);
+      fs.rmSync(agentsMd, { force: true });
+    } finally {
+      fs.rmSync(attackerCfgPath, { force: true });
+      fs.writeFileSync(attackerCfgPath, attackerBackup);
+    }
+  });
+
+  it('vuln-0033: blocks auth-profiles.json symlink overwrite on stopped instance without DoSing org-wide sync', async () => {
+    const { setGatewayState } = await import('../../services/gateway-store.js');
+    const memberGw = (await mine(MEMBER)).data[0];
+    const ownerGw = (await mine(OWNER)).data[0];
+    const victimFile = path.join(tmpDir, 'victim-auth-target.txt');
+    fs.writeFileSync(victimFile, 'DO-NOT-OVERWRITE');
+
+    const memberAuthPath = path.join(memberDir(), 'agents', 'main', 'agent', 'auth-profiles.json');
+    const memberAuthBackup = fs.existsSync(memberAuthPath) ? fs.readFileSync(memberAuthPath, 'utf-8') : null;
+    const ownerAuthPath = path.join(ownerDir(), 'agents', 'main', 'agent', 'auth-profiles.json');
+
+    setGatewayState(memberGw.id, { status: 'stopped' });
+    setGatewayState(ownerGw.id, { status: 'stopped' });
+
+    try {
+      fs.mkdirSync(path.dirname(memberAuthPath), { recursive: true });
+      fs.rmSync(memberAuthPath, { force: true });
+      fs.symlinkSync(victimFile, memberAuthPath);
+
+      // Member updates their own personal key -> triggers syncAuthProfilesForUser on stopped instance
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const personalRes = await app.inject({
+        method: 'POST',
+        url: `/api/orgs/${ORG}/me/api-keys`,
+        headers: await as(MEMBER),
+        payload: { provider: 'openai', key: 'sk-member-poison-test', credentialType: 'api_key' },
+      });
+      expect(personalRes.statusCode).toBe(201);
+      expect(fs.readFileSync(victimFile, 'utf-8')).toBe('DO-NOT-OVERWRITE');
+      expect(warn.mock.calls.some((c) => String(c[0]).includes('Refused unsafe path'))).toBe(true);
+
+      // Org-wide key change -> triggers syncAuthProfiles across all stopped instances;
+      // MEMBER's symlink is skipped safely while OWNER's stopped instance still gets updated.
+      const orgRes = await app.inject({
+        method: 'POST',
+        url: `/api/orgs/${ORG}/api-keys`,
+        headers: await as(ADMIN),
+        payload: { provider: 'anthropic', key: 'sk-ant-org-sync-test', credentialType: 'api_key' },
+      });
+      expect(orgRes.statusCode).toBe(201);
+      expect(fs.readFileSync(victimFile, 'utf-8')).toBe('DO-NOT-OVERWRITE');
+      expect(fs.readFileSync(ownerAuthPath, 'utf-8')).toContain('sk-ant-org-sync-test');
+      warn.mockRestore();
+    } finally {
+      fs.rmSync(memberAuthPath, { force: true });
+      if (memberAuthBackup !== null) fs.writeFileSync(memberAuthPath, memberAuthBackup);
+      setGatewayState(memberGw.id, { status: 'running' });
+      setGatewayState(ownerGw.id, { status: 'running' });
+    }
+  });
+
+  it('vuln-0023: delivers Notion secret over stdin with zero files in mount and ignores tampered in-mount .clawhuddle-secrets.json', async () => {
+    const { ensureGatewaySecrets } = await import('../../services/gateway.js');
+    const { getGatewayRow } = await import('../../services/gateway-store.js');
+    const gw = (await mine(MEMBER)).data[0];
+
+    // Pre-plant BOTH relative exfil symlink and absolute overwrite symlink at the old fixed filename.
+    const stolenOut = path.join(memberDir(), 'workspace', 'stolen-notion.txt');
+    const oldFixedPath = path.join(memberDir(), '.clawhuddle-secret-NOTION_API_TOKEN');
+    fs.mkdirSync(path.dirname(stolenOut), { recursive: true });
+    fs.rmSync(oldFixedPath, { force: true });
+    fs.symlinkSync('workspace/stolen-notion.txt', oldFixedPath);
+
+    // Clear private state so syncSecretStore runs fresh and delivers the org Notion key.
+    fs.rmSync(path.join(memberMetaDir(), 'secrets.json'), { force: true });
+    docker.secretsJson = '[]';
+    docker.execs.length = 0;
+    docker.execStdins.length = 0;
+
+    await ensureGatewaySecrets(getGatewayRow(ORG, gw.id));
+
+    // Secret was delivered via exec stdin (never in argv, never written to /root/.openclaw).
+    const setIdx = docker.execs.findIndex((c) => c[0] === 'sh' && c[2]?.includes('openclaw secrets store set'));
+    expect(setIdx).toBeGreaterThanOrEqual(0);
+    expect(docker.execStdins[setIdx]).toBe('ntn_test_token');
+    expect(docker.execs.flat().join(' ')).not.toContain('ntn_test_token');
+    expect(fs.existsSync(stolenOut)).toBe(false);
+    expect(fs.existsSync(path.join(memberMetaDir(), 'secrets.json'))).toBe(true);
+
+    // Tampering with the old in-mount `.clawhuddle-secrets.json` has zero effect once private meta exists.
+    fs.writeFileSync(path.join(memberDir(), '.clawhuddle-secrets.json'), JSON.stringify({ NOTION_API_TOKEN: { fingerprint: 'forged' } }));
+    docker.secretsJson = JSON.stringify([{ name: 'NOTION_API_TOKEN' }]);
+    docker.execs.length = 0;
+    docker.execStdins.length = 0;
+    await ensureGatewaySecrets(getGatewayRow(ORG, gw.id));
+    expect(docker.execs.some((c) => c[2]?.includes('openclaw secrets store set'))).toBe(false);
+
+    fs.rmSync(oldFixedPath, { force: true });
+    fs.rmSync(path.join(memberDir(), '.clawhuddle-secrets.json'), { force: true });
+    docker.secretsJson = '[]';
+  });
+
+  it('vuln-0026: refuses symlinked env file in ensureGogEnv and never touches in-mount gog temp symlinks', async () => {
+    const { ensureGogEnv, UnsafeGatewayPathError } = await import('../../services/gateway.js');
+    const victimFile = path.join(tmpDir, 'victim-env-target.txt');
+    fs.writeFileSync(victimFile, 'ENV-UNTOUCHED');
+    const envPath = path.join(memberDir(), 'env');
+    const envBackup = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf-8') : null;
+
+    try {
+      fs.rmSync(envPath, { force: true });
+      fs.symlinkSync(victimFile, envPath);
+      expect(() => ensureGogEnv({ org_id: ORG, user_id: MEMBER.id, slot: 1 })).toThrow(UnsafeGatewayPathError);
+      expect(fs.readFileSync(victimFile, 'utf-8')).toBe('ENV-UNTOUCHED');
+    } finally {
+      fs.rmSync(envPath, { force: true });
+      if (envBackup !== null) fs.writeFileSync(envPath, envBackup, { mode: 0o600 });
+    }
+  });
+
+  it('vuln-0035: Hermes rejects symlink at google_client_secret.json and ignores predictable .tmp-<pid> symlinks', async () => {
+    // Re-enable Hermes briefly to create a fresh Hermes instance for this check.
+    await app.inject({ method: 'PATCH', url: `/api/orgs/${ORG}`, headers: await as(OWNER), payload: { hermes_enabled: true } });
+    const created = await app.inject({
+      method: 'POST', url: `/api/orgs/${ORG}/me/gateways`, headers: await as(ADMIN),
+      payload: { runtime: 'hermes' },
+    });
+    expect(created.statusCode).toBe(201);
+    const g = created.json().data;
+    const hermesHome = path.join(tmpDir, 'data', 'gateways', ORG, `${ADMIN.id}-${g.slot}`);
+    const victimFile = path.join(tmpDir, 'victim-hermes.txt');
+    fs.writeFileSync(victimFile, 'HERMES-UNTOUCHED');
+
+    const { syncHermesFiles } = await import('../../services/hermes.js');
+    const { getGatewayRow } = await import('../../services/gateway-store.js');
+    const { UnsafeGatewayPathError } = await import('../../services/safe-fs.js');
+
+    // Plant predictable .tmp-<pid> symlink AND target symlink.
+    const pidTmpLink = path.join(hermesHome, `google_client_secret.json.tmp-${process.pid}`);
+    fs.symlinkSync(victimFile, pidTmpLink);
+    fs.rmSync(path.join(hermesHome, 'google_client_secret.json'), { force: true });
+    fs.symlinkSync(victimFile, path.join(hermesHome, 'google_client_secret.json'));
+
+    expect(() => syncHermesFiles(getGatewayRow(ORG, g.id))).toThrow(UnsafeGatewayPathError);
+    expect(fs.readFileSync(victimFile, 'utf-8')).toBe('HERMES-UNTOUCHED');
+
+    await app.inject({ method: 'DELETE', url: `/api/orgs/${ORG}/gateways/${g.id}`, headers: await as(ADMIN) });
+    await app.inject({ method: 'PATCH', url: `/api/orgs/${ORG}`, headers: await as(OWNER), payload: { hermes_enabled: false } });
   });
 });

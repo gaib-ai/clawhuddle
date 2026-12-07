@@ -23,6 +23,7 @@ import {
   finishGoogleSignIn,
   removeGoogleAccount,
   GatewayLimitError,
+  UnsafeGatewayPathError,
 } from '../../services/gateway.js';
 import {
   containerNameFor,
@@ -124,6 +125,13 @@ function requireGatewayAccess(opts: { release?: boolean; ownOnly?: boolean; remo
 function sendGatewayError(reply: FastifyReply, err: any) {
   if (err instanceof GatewayLimitError) {
     return reply.status(403).send({ error: err.code, message: err.message, limit: err.limit, current: err.current });
+  }
+  if (err instanceof UnsafeGatewayPathError) {
+    return reply.status(400).send({ error: err.code, message: 'Instance contains an unsafe file path' });
+  }
+  // Never leak raw host filesystem paths or process PIDs from Node errno errors.
+  if (err && typeof err === 'object' && typeof err.syscall === 'string' && typeof err.code === 'string') {
+    return reply.status(400).send({ error: 'gateway_error', message: 'Instance filesystem operation failed' });
   }
   return reply.status(400).send({ error: 'gateway_error', message: err.message });
 }
@@ -335,10 +343,23 @@ export async function orgGatewayRoutes(app: FastifyInstance) {
         return reply.status(400).send({ error: 'validation', message: 'No updatable fields provided' });
       }
 
+      const prev = {
+        label: request.gateway!.label,
+        primary_provider: request.gateway!.primary_provider,
+        primary_model: request.gateway!.primary_model,
+      };
       setGatewayState(request.gateway!.id, patch);
       // The primary provider is baked into agents.defaults at config-generation
       // time; rewrite the file now, the change takes effect on the next restart.
-      if ('primary_provider' in patch || 'primary_model' in patch) syncGatewayConfig(request.orgId!, request.gateway!.id);
+      if ('primary_provider' in patch || 'primary_model' in patch) {
+        try {
+          syncGatewayConfig(request.orgId!, request.gateway!.id);
+        } catch (err) {
+          setGatewayState(request.gateway!.id, prev);
+          request.log.warn({ err, orgId: request.orgId, gatewayId: request.gateway!.id }, 'gateway config sync refused');
+          return sendGatewayError(reply, err);
+        }
+      }
 
       return { data: summarizeGateway(findGatewayRow(request.orgId!, request.gateway!.id)!) };
     },

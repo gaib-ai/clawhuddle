@@ -56,6 +56,13 @@ import {
 } from "./hermes-config.js";
 import { installSkillsForUser } from "./skill-installer.js";
 import type { GoogleAccountsInfo } from "./gateway.js";
+import {
+  ensureDirInRoot,
+  isRegularFileInRoot,
+  readFileInRoot,
+  writeIfChangedInRoot,
+  writePrivateFile,
+} from "./safe-fs.js";
 
 export const HERMES_IMAGE = process.env.HERMES_IMAGE || "clawhuddle-hermes:local";
 
@@ -82,33 +89,27 @@ const getHostHermesManagedDir = (ref: GatewayRef) => path.join(getHostDataDir(),
 
 // --- files ------------------------------------------------------------------
 
-/** chown that tolerates not being root (tests, local dev without Docker Desktop's root). */
-function chown(target: string, uid: number, gid: number): void {
-  try {
-    fs.chownSync(target, uid, gid);
-  } catch (err: any) {
-    if (err?.code !== "EPERM") throw err;
-  }
+/** Atomic write for API-private managed files (`getHermesManagedDir`), never following symlinks. */
+function writeManagedIfChanged(file: string, content: string, mode: number, uid: number, gid: number): boolean {
+  return writePrivateFile(file, content, { mode, dirMode: 0o755, uid, gid });
 }
 
-/** Atomic write that leaves an identical file alone. Returns whether it wrote. */
-function writeIfChanged(file: string, content: string, mode: number, uid: number, gid: number): boolean {
-  let current: string | null = null;
-  try { current = fs.readFileSync(file, "utf-8"); } catch { /* missing */ }
-  if (current === content) return false;
-  const tmp = `${file}.tmp-${process.pid}`;
-  fs.writeFileSync(tmp, content, { mode });
-  fs.chmodSync(tmp, mode);
-  chown(tmp, uid, gid);
-  fs.renameSync(tmp, file);
-  return true;
+/** Safe write inside the untrusted Hermes home mount (`getGatewayDir`), rejecting symlinks. */
+function writeHomeIfChanged(home: string, relPath: string, content: string, mode: number): boolean {
+  return writeIfChangedInRoot(home, relPath, content, {
+    mode,
+    uid: HERMES_UID,
+    gid: HERMES_UID,
+    createDirs: true,
+    dirUid: HERMES_UID,
+    dirGid: HERMES_UID,
+    stagingBaseDir: getDataDir(),
+  });
 }
 
-/** A directory inside the home that the agent must be able to write. */
-function ensureHomeDir(dir: string): void {
-  if (fs.existsSync(dir)) return;
-  fs.mkdirSync(dir, { recursive: true });
-  chown(dir, HERMES_UID, HERMES_UID);
+/** A directory inside the home that the agent must be able to write (no symlinks). */
+function ensureHomeDir(home: string, relDir: string): string {
+  return ensureDirInRoot(home, relDir, { uid: HERMES_UID, gid: HERMES_UID });
 }
 
 interface HermesState {
@@ -134,7 +135,7 @@ function readState(ref: GatewayRef): HermesState {
 function writeState(ref: GatewayRef, state: HermesState): void {
   const dir = getHermesManagedDir(ref);
   fs.mkdirSync(dir, { recursive: true });
-  writeIfChanged(path.join(dir, STATE_FILE), JSON.stringify(state, null, 2) + "\n", 0o600, 0, 0);
+  writeManagedIfChanged(path.join(dir, STATE_FILE), JSON.stringify(state, null, 2) + "\n", 0o600, 0, 0);
 }
 
 function resolveManaged(g: GatewayRow): HermesManaged {
@@ -147,15 +148,13 @@ function resolveManaged(g: GatewayRow): HermesManaged {
   });
 }
 
-const googleClientPath = (ref: GatewayRef) => path.join(getGatewayDir(ref), GOOGLE_CLIENT_FILE);
-
 /**
  * injected: the org's client is the one in the home. member: a client file we
  * have no record of, so the member's own, never replaced. pending: ours is not
  * written yet (the home does not exist before the first deploy).
  */
 function googleClientState(ref: GatewayRef, client: string | null): SecretInjectionState {
-  const exists = fs.existsSync(googleClientPath(ref));
+  const exists = isRegularFileInRoot(getGatewayDir(ref), GOOGLE_CLIENT_FILE);
   const recorded = readState(ref).googleClient;
   if (exists && !recorded) return "member";
   if (!client) return "none";
@@ -166,7 +165,7 @@ function syncGoogleClient(g: GatewayRow, client: string | null): void {
   if (!client || googleClientState(g, client) !== "pending") return;
   const content = hermesGoogleClientFile(client);
   if (!content) return;
-  writeIfChanged(googleClientPath(g), content, 0o600, HERMES_UID, HERMES_UID);
+  writeHomeIfChanged(getGatewayDir(g), GOOGLE_CLIENT_FILE, content, 0o600);
   writeState(g, { ...readState(g), googleClient: hermesFingerprint(client) });
   console.log(`[hermes] Google OAuth client installed on ${refLabel(g)}`);
 }
@@ -178,24 +177,27 @@ function syncGoogleClient(g: GatewayRow, client: string | null): void {
  */
 function syncPlatformSkills(g: GatewayRow, managed: HermesManaged): void {
   const home = getGatewayDir(g);
-  ensureHomeDir(path.join(home, "skills"));
-  const root = path.join(home, "skills", HERMES_SKILL_CATEGORY);
-  ensureHomeDir(root);
+  ensureHomeDir(home, "skills");
+  const root = ensureHomeDir(home, path.join("skills", HERMES_SKILL_CATEGORY));
 
-  const wanted = hermesPlatformSkills({ notion: managed.notion, google: fs.existsSync(googleClientPath(g)) });
+  const wanted = hermesPlatformSkills({
+    notion: managed.notion,
+    google: isRegularFileInRoot(home, GOOGLE_CLIENT_FILE),
+  });
   for (const skill of wanted) {
+    const skillRel = path.join("skills", HERMES_SKILL_CATEGORY, skill.name);
     const dir = path.join(root, skill.name);
-    const marker = path.join(dir, SKILL_MARKER);
-    if (fs.existsSync(dir) && !fs.existsSync(marker)) continue;
-    ensureHomeDir(dir);
-    writeIfChanged(path.join(dir, "SKILL.md"), skill.content, 0o644, HERMES_UID, HERMES_UID);
-    writeIfChanged(marker, "", 0o644, HERMES_UID, HERMES_UID);
+    const markerRel = path.join(skillRel, SKILL_MARKER);
+    if (fs.existsSync(dir) && !isRegularFileInRoot(home, markerRel)) continue;
+    ensureHomeDir(home, skillRel);
+    writeHomeIfChanged(home, path.join(skillRel, "SKILL.md"), skill.content, 0o644);
+    writeHomeIfChanged(home, markerRel, "", 0o644);
   }
   const names = new Set(wanted.map((s) => s.name));
   for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
     if (!entry.isDirectory() || names.has(entry.name)) continue;
-    const dir = path.join(root, entry.name);
-    if (fs.existsSync(path.join(dir, SKILL_MARKER))) fs.rmSync(dir, { recursive: true, force: true });
+    const markerRel = path.join("skills", HERMES_SKILL_CATEGORY, entry.name, SKILL_MARKER);
+    if (isRegularFileInRoot(home, markerRel)) fs.rmSync(path.join(root, entry.name), { recursive: true, force: true });
   }
 }
 
@@ -210,10 +212,10 @@ export function syncHermesFiles(g: GatewayRow): HermesManaged {
   const dir = getHermesManagedDir(g);
   fs.mkdirSync(dir, { recursive: true });
   // Root-owned, group-readable by the hermes user: the instance reads them and cannot change them.
-  writeIfChanged(path.join(dir, ".env"), renderHermesEnv(managed.env), 0o640, 0, HERMES_UID);
+  writeManagedIfChanged(path.join(dir, ".env"), renderHermesEnv(managed.env), 0o640, 0, HERMES_UID);
   const proxies = readState(g).trustedProxies ?? [];
   const config = { ...(managed.config ?? {}), ...(proxies.length ? { dashboard: { trusted_proxies: proxies } } : {}) };
-  writeIfChanged(path.join(dir, "config.yaml"), JSON.stringify(config, null, 2) + "\n", 0o640, 0, HERMES_UID);
+  writeManagedIfChanged(path.join(dir, "config.yaml"), JSON.stringify(config, null, 2) + "\n", 0o640, 0, HERMES_UID);
 
   if (fs.existsSync(getGatewayDir(g))) {
     syncGoogleClient(g, managed.googleClient);
@@ -239,10 +241,9 @@ export async function prepareHermesDeploy(g: GatewayRow, skills: Skill[]): Promi
   const home = getGatewayDir(g);
   // The top directory keeps whatever owner it has: Hermes's boot hook re-owns a home that is not its own.
   fs.mkdirSync(home, { recursive: true });
-  ensureHomeDir(path.join(home, "workspace"));
-  const config = path.join(home, "config.yaml");
-  if (!fs.existsSync(config)) {
-    writeIfChanged(config, seedHermesConfig(process.env.USAGE_TIME_ZONE || "Asia/Singapore"), 0o600, HERMES_UID, HERMES_UID);
+  ensureHomeDir(home, "workspace");
+  if (readFileInRoot(home, "config.yaml") === null) {
+    writeHomeIfChanged(home, "config.yaml", seedHermesConfig(process.env.USAGE_TIME_ZONE || "Asia/Singapore"), 0o600);
   }
   await installOrgSkills(g, skills);
   if (!IS_LOCAL_DEV) {
@@ -258,9 +259,8 @@ export async function prepareHermesDeploy(g: GatewayRow, skills: Skill[]): Promi
  */
 async function installOrgSkills(g: GatewayRow, skills: Skill[]): Promise<void> {
   const home = getGatewayDir(g);
-  ensureHomeDir(path.join(home, "skills"));
-  const root = path.join(home, "skills", HERMES_SKILL_CATEGORY);
-  ensureHomeDir(root);
+  ensureHomeDir(home, "skills");
+  const root = ensureHomeDir(home, path.join("skills", HERMES_SKILL_CATEGORY));
   const installed = new Set(
     await installSkillsForUser(path.join(g.org_id, gatewayDirName(g.user_id, g.slot)), skills, {
       subdir: HERMES_SKILL_CATEGORY,
@@ -269,8 +269,8 @@ async function installOrgSkills(g: GatewayRow, skills: Skill[]): Promise<void> {
   );
   for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
     if (!entry.isDirectory() || installed.has(entry.name)) continue;
-    const dir = path.join(root, entry.name);
-    if (!fs.existsSync(path.join(dir, SKILL_MARKER))) fs.rmSync(dir, { recursive: true, force: true });
+    const markerRel = path.join("skills", HERMES_SKILL_CATEGORY, entry.name, SKILL_MARKER);
+    if (!isRegularFileInRoot(home, markerRel)) fs.rmSync(path.join(root, entry.name), { recursive: true, force: true });
   }
 }
 
@@ -357,10 +357,15 @@ function redact(text: string): string {
 }
 
 /** Runs the image's helper and returns its JSON (see docker/hermes/helper.py). */
-async function runHelper(g: GatewayRef, args: string[], timeoutMs = 30000): Promise<any> {
+async function runHelper(g: GatewayRef, args: string[], timeoutMs = 30000, stdin?: string): Promise<any> {
   let stdout: string;
   try {
-    stdout = await execInContainer(containerNameFor(g), [PYTHON, HELPER, ...args], timeoutMs, { user: HERMES_USER });
+    stdout = await execInContainer(
+      containerNameFor(g),
+      [PYTHON, HELPER, ...args],
+      timeoutMs,
+      { user: HERMES_USER, ...(stdin !== undefined ? { stdin } : {}) },
+    );
   } catch (err: any) {
     throw new Error(redact(String(err?.message ?? err)));
   }
@@ -434,15 +439,18 @@ export function hermesSecretStatus(g: GatewayRow): Record<string, SecretInjectio
  */
 export function getHermesGoogleAccounts(g: GatewayRow): GoogleAccountsInfo {
   const home = getGatewayDir(g);
-  if (!fs.existsSync(googleClientPath(g))) {
+  if (!isRegularFileInRoot(home, GOOGLE_CLIENT_FILE)) {
     const { googleClient } = resolveManaged(g);
     if (!googleClient) return { readiness: "no-client", accounts: [] };
     syncHermesFiles(g);
-    if (!fs.existsSync(googleClientPath(g))) return { readiness: "pending", accounts: [] };
+    if (!isRegularFileInRoot(home, GOOGLE_CLIENT_FILE)) return { readiness: "pending", accounts: [] };
   }
-  if (!fs.existsSync(path.join(home, GOOGLE_TOKEN_FILE))) return { readiness: "ready", accounts: [] };
+  if (!isRegularFileInRoot(home, GOOGLE_TOKEN_FILE)) return { readiness: "ready", accounts: [] };
   let email = "";
-  try { email = String(JSON.parse(fs.readFileSync(path.join(home, GOOGLE_LABEL_FILE), "utf-8")).email ?? ""); } catch { /* connected by hand */ }
+  try {
+    const label = readFileInRoot(home, GOOGLE_LABEL_FILE);
+    if (label !== null) email = String(JSON.parse(label).email ?? "");
+  } catch { /* connected by hand */ }
   return { readiness: "ready", accounts: [{ email: email || "Google account", services: HERMES_GOOGLE_SERVICES }] };
 }
 
@@ -455,19 +463,11 @@ export async function startHermesGoogleSignIn(g: GatewayRow): Promise<{ authUrl:
 
 /**
  * `redirectUrl` is the address Google sent the browser to (already validated
- * as loopback with a code and state). It reaches the helper through a
- * transient 0600 file in the home, never on a command line or in a log.
+ * as loopback with a code and state). It reaches the helper through non-TTY
+ * exec stdin (`/dev/stdin`), never touching `/opt/data`, argv, or logs.
  */
 export async function finishHermesGoogleSignIn(g: GatewayRow, email: string, redirectUrl: string): Promise<GoogleAccountsInfo> {
-  const tmp = ".clawhuddle-google-redirect.tmp";
-  const hostPath = path.join(getGatewayDir(g), tmp);
-  fs.writeFileSync(hostPath, redirectUrl, { mode: 0o600 });
-  chown(hostPath, HERMES_UID, HERMES_UID);
-  try {
-    await runHelper(g, ["google-finish", `${HERMES_HOME}/${tmp}`, email], 60000);
-  } finally {
-    fs.rmSync(hostPath, { force: true });
-  }
+  await runHelper(g, ["google-finish", "/dev/stdin", email], 60000, redirectUrl);
   console.log(`[hermes] Google account connected on ${refLabel(g)}`);
   return getHermesGoogleAccounts(g);
 }

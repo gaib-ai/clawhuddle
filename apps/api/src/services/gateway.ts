@@ -19,7 +19,9 @@ import {
   getDataDir,
   getGatewayChannelTokens,
   getGatewayDir,
+  getGatewayMetaDir,
   getGatewayRow,
+  getHostDataDir,
   getHostGatewayDir,
   getPrimaryPin,
   listMemberGateways,
@@ -66,8 +68,19 @@ import {
 } from "./hermes.js";
 import { HERMES_DASHBOARD_PORT } from "./hermes-config.js";
 import type { GatewayRuntime } from "@clawhuddle/shared";
+import {
+  UnsafeGatewayPathError,
+  createPrivateTempFile,
+  isRegularFileInRoot,
+  readFileInRoot,
+  renameInRoot,
+  resolveSafeSqliteInRoot,
+  writeFileInRoot,
+  writePrivateFile,
+} from "./safe-fs.js";
 
 export { getContainerName, GatewayLimitError } from "./gateway-store.js";
+export { UnsafeGatewayPathError } from "./safe-fs.js";
 export { demuxDockerStream, execInContainer } from "./docker.js";
 
 const GATEWAY_IMAGE = "clawhuddle-gateway:local";
@@ -266,19 +279,16 @@ function writeAuthProfiles(ref: GatewayRef, persist = true): {
     if (ids.length > 1) orderFiltered[provider] = ids;
   }
 
-  const authProfilesPath = path.join(
-    getGatewayDir(ref),
-    "agents", "main", "agent", "auth-profiles.json",
-  );
   if (persist) {
-    fs.mkdirSync(path.dirname(authProfilesPath), { recursive: true });
-    fs.writeFileSync(
-      authProfilesPath,
+    writeFileInRoot(
+      getGatewayDir(ref),
+      path.join("agents", "main", "agent", "auth-profiles.json"),
       JSON.stringify({
         version: 1,
         profiles,
         ...(Object.keys(orderFiltered).length > 0 ? { order: orderFiltered } : {}),
       }, null, 2),
+      { createDirs: true },
     );
   }
 
@@ -301,14 +311,25 @@ function writeAuthProfiles(ref: GatewayRef, persist = true): {
 
 type SecretState = Record<string, { fingerprint: string | null }>;
 
+/** API-private secret state file (outside `/root/.openclaw` so agents cannot tamper or symlink it). */
 function secretStatePath(ref: GatewayRef): string {
-  return path.join(getGatewayDir(ref), ".clawhuddle-secrets.json");
+  return path.join(getGatewayMetaDir(ref), "secrets.json");
 }
 
-/** What we know is in the store: name -> our fingerprint (null = member-managed). Undefined = never looked. */
+/**
+ * What we know is in the store: name -> our fingerprint (null = member-managed).
+ * Undefined = never looked. Falls back once to the legacy in-mount path (no-follow)
+ * for instances deployed before metadata moved to `getGatewayMetaDir`.
+ */
 function readSecretState(ref: GatewayRef): SecretState | undefined {
   try {
     return JSON.parse(fs.readFileSync(secretStatePath(ref), "utf-8")) as SecretState;
+  } catch (err: any) {
+    if (err?.code !== "ENOENT") return undefined;
+  }
+  try {
+    const legacy = readFileInRoot(getGatewayDir(ref), ".clawhuddle-secrets.json");
+    return legacy !== null ? (JSON.parse(legacy) as SecretState) : undefined;
   } catch {
     return undefined;
   }
@@ -411,18 +432,19 @@ async function syncSecretStore(g: GatewayRow, containerName: string): Promise<vo
     const fp = secretFingerprint(s.value);
     if (rec && rec.fingerprint === null) continue;            // the member's own entry
     if (rec && rec.fingerprint === fp) continue;              // already ours, unchanged
-    const valueFile = `.clawhuddle-secret-${s.name}`;
-    const hostPath = path.join(getGatewayDir(g), valueFile);
-    fs.writeFileSync(hostPath, s.value, { mode: 0o600 });
-    try {
-      await execInContainer(containerName, [
-        "openclaw", "secrets", "store", "set", s.name, "--kind", "secret",
-        ...s.allowedHosts.flatMap((h) => ["--allow-host", h]),
-        "--value-file", `/root/.openclaw/${valueFile}`,
-      ], 30000);
-    } finally {
-      fs.rmSync(hostPath, { force: true });
-    }
+    // Deliver the secret over non-TTY exec stdin into a container-local 0600 mktemp
+    // file (never touching `/root/.openclaw`, argv, or logs).
+    const allowedArgs = s.allowedHosts.flatMap((h) => ["--allow-host", h]);
+    await execInContainer(
+      containerName,
+      [
+        "sh", "-c",
+        'umask 077; f=$(mktemp /tmp/.clawhuddle-secret.XXXXXX) || exit 1; trap \'rm -f "$f"\' EXIT INT TERM; cat > "$f" && openclaw secrets store set "$@" --value-file "$f"',
+        "sh", s.name, "--kind", "secret", ...allowedArgs,
+      ],
+      30000,
+      { stdin: s.value },
+    );
     state[s.name] = { fingerprint: fp };
     injected++;
     console.log(`[gateway] secret ${s.name} set in store for ${refLabel(g)} (${s.allowedHosts.join(", ")})`);
@@ -435,10 +457,13 @@ async function syncSecretStore(g: GatewayRow, containerName: string): Promise<vo
   }
 
   const changed = JSON.stringify(before ?? null) !== JSON.stringify(state);
-  if (changed) {
-    fs.writeFileSync(secretStatePath(g), JSON.stringify(state, null, 2), { mode: 0o600 });
-    // Refs follow the state file; openclaw.json hot-reloads.
-    regenerateGatewayConfig(getGatewayRow(g.org_id, g.id));
+  const needsMigration = !fs.existsSync(secretStatePath(g));
+  if (changed || needsMigration) {
+    writePrivateFile(secretStatePath(g), JSON.stringify(state, null, 2), { mode: 0o600 });
+    if (changed) {
+      // Refs follow the state file; openclaw.json hot-reloads.
+      regenerateGatewayConfig(getGatewayRow(g.org_id, g.id));
+    }
   }
 }
 
@@ -477,13 +502,18 @@ type GogState = { fingerprint: string };
 
 const GOG_ENV_KEYS = ["GOG_KEYRING_BACKEND", "GOG_KEYRING_PASSWORD"] as const;
 
-const gogStatePath = (ref: GatewayRef) => path.join(getGatewayDir(ref), ".clawhuddle-gog.json");
-const gogCredentialsPath = (ref: GatewayRef) => path.join(getGatewayDir(ref), "gog", "data", "credentials.json");
-const memberEnvPath = (ref: GatewayRef) => path.join(getGatewayDir(ref), "env");
+const gogStatePath = (ref: GatewayRef) => path.join(getGatewayMetaDir(ref), "gog.json");
+const GOG_CREDENTIALS_REL = path.join("gog", "data", "credentials.json");
 
 function readGogState(ref: GatewayRef): GogState | undefined {
   try {
     return JSON.parse(fs.readFileSync(gogStatePath(ref), "utf-8")) as GogState;
+  } catch (err: any) {
+    if (err?.code !== "ENOENT") return undefined;
+  }
+  try {
+    const legacy = readFileInRoot(getGatewayDir(ref), ".clawhuddle-gog.json");
+    return legacy !== null ? (JSON.parse(legacy) as GogState) : undefined;
   } catch {
     return undefined;
   }
@@ -491,18 +521,22 @@ function readGogState(ref: GatewayRef): GogState | undefined {
 
 /** gog already has a client we did not put there. */
 function gogMemberManaged(ref: GatewayRef): boolean {
-  return !readGogState(ref) && fs.existsSync(gogCredentialsPath(ref));
+  return !readGogState(ref) && isRegularFileInRoot(getGatewayDir(ref), GOG_CREDENTIALS_REL);
 }
 
 /** KEY=value lines of the member env file the entrypoint loads. */
-function readMemberEnv(ref: GatewayRef): Map<string, string> {
+function readMemberEnv(ref: GatewayRef, strict = false): Map<string, string> {
   const env = new Map<string, string>();
   try {
-    for (const line of fs.readFileSync(memberEnvPath(ref), "utf-8").split("\n")) {
+    const raw = readFileInRoot(getGatewayDir(ref), "env");
+    if (raw === null) return env;
+    for (const line of raw.split("\n")) {
       const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line);
       if (m) env.set(m[1], m[2]);
     }
-  } catch { /* no file */ }
+  } catch (err) {
+    if (strict && err instanceof UnsafeGatewayPathError) throw err;
+  }
   return env;
 }
 
@@ -525,16 +559,19 @@ export function gogClientState(ref: GatewayRef, client: string | null): SecretIn
  */
 export function ensureGogEnv(ref: GatewayRef): void {
   if (!writeAuthProfiles(ref, false).gogClient || gogMemberManaged(ref)) return;
-  const env = readMemberEnv(ref);
+  const env = readMemberEnv(ref, true);
   const add: string[] = [];
   if (!env.has("GOG_KEYRING_BACKEND")) add.push("GOG_KEYRING_BACKEND=file");
   if (!env.has("GOG_KEYRING_PASSWORD")) add.push(`GOG_KEYRING_PASSWORD=${crypto.randomBytes(24).toString("hex")}`);
   if (add.length === 0) return;
-  const file = memberEnvPath(ref);
-  const current = fs.existsSync(file) ? fs.readFileSync(file, "utf-8") : "";
+  const root = getGatewayDir(ref);
+  const current = readFileInRoot(root, "env") ?? "";
   const sep = current && !current.endsWith("\n") ? "\n" : "";
-  fs.writeFileSync(file, `${current}${sep}${add.join("\n")}\n`, { mode: 0o600 });
-  fs.chmodSync(file, 0o600);
+  writeFileInRoot(root, "env", `${current}${sep}${add.join("\n")}\n`, {
+    mode: 0o600,
+    createDirs: true,
+    stagingBaseDir: getDataDir(),
+  });
   console.log(`[gateway] gog keyring env added for ${refLabel(ref)} (${add.map((l) => l.split("=")[0]).join(", ")})`);
 }
 
@@ -545,19 +582,25 @@ function gogClientOutOfDate(ref: GatewayRef, client: string | null): boolean {
 /** On a running instance whose env carries the keyring settings: install or update our client. */
 async function syncGogClient(g: GatewayRow, containerName: string): Promise<void> {
   const client = writeAuthProfiles(g, false).gogClient;
-  if (!gogClientOutOfDate(g, client)) return;
-  const tmp = ".clawhuddle-gog-client.tmp.json";
-  const hostPath = path.join(getGatewayDir(g), tmp);
-  fs.writeFileSync(hostPath, client!, { mode: 0o600 });
-  try {
-    // Same env the gateway process got from the entrypoint; nothing secret on the command line.
-    await execInContainer(containerName, [
-      "sh", "-c", 'set -a; . /root/.openclaw/env; set +a; exec gog auth credentials set "$0"', `/root/.openclaw/${tmp}`,
-    ], 30000);
-  } finally {
-    fs.rmSync(hostPath, { force: true });
+  if (!gogClientOutOfDate(g, client)) {
+    const existing = readGogState(g);
+    if (existing && !fs.existsSync(gogStatePath(g))) {
+      writePrivateFile(gogStatePath(g), JSON.stringify(existing, null, 2), { mode: 0o600 });
+    }
+    return;
   }
-  fs.writeFileSync(gogStatePath(g), JSON.stringify({ fingerprint: secretFingerprint(client!) }, null, 2), { mode: 0o600 });
+  // Same env the gateway process got from the entrypoint; secret travels via
+  // non-TTY exec stdin into a container-local 0600 mktemp file (never `/root/.openclaw`).
+  await execInContainer(
+    containerName,
+    [
+      "sh", "-c",
+      'set -a; . /root/.openclaw/env; set +a; umask 077; f=$(mktemp /tmp/.clawhuddle-gog-client.XXXXXX) || exit 1; trap \'rm -f "$f"\' EXIT INT TERM; cat > "$f" && gog auth credentials set "$f"',
+    ],
+    30000,
+    { stdin: client! },
+  );
+  writePrivateFile(gogStatePath(g), JSON.stringify({ fingerprint: secretFingerprint(client!) }, null, 2), { mode: 0o600 });
   console.log(`[gateway] gog OAuth client set for ${refLabel(g)}`);
 }
 
@@ -622,14 +665,17 @@ function gogErrorMessage(err: unknown): string {
 }
 
 /** Runs gog in the instance with the env the gateway booted with. */
-function execGog(containerName: string, script: string, args: string[], timeoutMs = 30000): Promise<string> {
-  return execInContainer(containerName, [
-    "sh", "-c", `[ -f /root/.openclaw/env ] && { set -a; . /root/.openclaw/env; set +a; }; ${script}`, ...args,
-  ], timeoutMs);
+function execGog(containerName: string, script: string, args: string[], timeoutMs = 30000, stdin?: string): Promise<string> {
+  return execInContainer(
+    containerName,
+    ["sh", "-c", `[ -f /root/.openclaw/env ] && { set -a; . /root/.openclaw/env; set +a; }; ${script}`, ...args],
+    timeoutMs,
+    stdin !== undefined ? { stdin } : {},
+  );
 }
 
 function googleReadiness(g: GatewayRow): GoogleSignInReadiness {
-  if (fs.existsSync(gogCredentialsPath(g))) return gogEnvReady(g) ? "ready" : "keyring";
+  if (isRegularFileInRoot(getGatewayDir(g), GOG_CREDENTIALS_REL)) return gogEnvReady(g) ? "ready" : "keyring";
   if (!writeAuthProfiles(g, false).gogClient) return "no-client";
   return gogEnvReady(g) ? "pending" : "restart";
 }
@@ -683,17 +729,16 @@ export async function finishGoogleSignIn(orgId: string, gatewayId: string, email
   const url = assertRedirect(redirectUrl);
   const g = requireRunning(orgId, gatewayId);
   if (g.runtime === "hermes") return finishHermesGoogleSignIn(g, email, url);
-  const tmp = ".clawhuddle-google-redirect.tmp";
-  const hostPath = path.join(getGatewayDir(g), tmp);
-  fs.writeFileSync(hostPath, url, { mode: 0o600 });
   try {
-    await execGog(containerNameFor(g),
-      `exec gog auth add "$0" --step=2 --auth-url "$(cat "$2")" ${GOG_SIGN_IN_FLAGS}`,
-      [email, GOG_SIGN_IN_SERVICES, `/root/.openclaw/${tmp}`], 60000);
+    await execGog(
+      containerNameFor(g),
+      `exec gog auth add "$0" --step=2 --auth-url "$(cat)" ${GOG_SIGN_IN_FLAGS}`,
+      [email, GOG_SIGN_IN_SERVICES],
+      60000,
+      url,
+    );
   } catch (err) {
     throw new Error(gogErrorMessage(err));
-  } finally {
-    fs.rmSync(hostPath, { force: true });
   }
   console.log(`[gateway] Google account ${email} signed in to gog on ${refLabel(g)}`);
   return getGoogleAccounts(orgId, gatewayId);
@@ -721,12 +766,26 @@ function getTokenKioskBaseUrl(): string {
 /** Profile ids minted by writeAuthProfiles(), e.g. "openai:oauth", "google:manual-2". */
 const MANAGED_PROFILE_ID = /^[^:]+:(manual|oauth|setup-token)(-\d+)?$/;
 
-/** Our record of which credential each profile id was last handed to the importer. */
+/** Our record of which credential each profile id was last handed to the importer (API-private). */
 function authFingerprintPath(ref: GatewayRef): string {
-  return path.join(
-    getGatewayDir(ref),
-    "agents", "main", "agent", ".clawhuddle-auth-fingerprints.json",
-  );
+  return path.join(getGatewayMetaDir(ref), "auth-fingerprints.json");
+}
+
+function readAuthFingerprints(ref: GatewayRef): Record<string, string> {
+  try {
+    return JSON.parse(fs.readFileSync(authFingerprintPath(ref), "utf-8")) as Record<string, string>;
+  } catch (err: any) {
+    if (err?.code !== "ENOENT") return {};
+  }
+  try {
+    const legacy = readFileInRoot(
+      getGatewayDir(ref),
+      path.join("agents", "main", "agent", ".clawhuddle-auth-fingerprints.json"),
+    );
+    return legacy !== null ? (JSON.parse(legacy) as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
 }
 
 /**
@@ -763,8 +822,8 @@ type AuthProfileMap = Record<string, unknown>;
  */
 function readAuthStoreProfiles(ref: GatewayRef, which: keyof typeof AUTH_STORES): AuthProfileMap | null {
   const loc = AUTH_STORES[which];
-  const storePath = path.join(getGatewayDir(ref), ...loc.file);
-  if (!fs.existsSync(storePath)) return null;
+  const storePath = resolveSafeSqliteInRoot(getGatewayDir(ref), path.join(...loc.file));
+  if (!storePath) return null;
   const store = new Database(storePath, { readonly: true, fileMustExist: true });
   try {
     let row: { json: string } | undefined;
@@ -831,10 +890,7 @@ export function reconcileAuthProfileStore(
   profiles: Record<string, Record<string, unknown>>,
   fingerprints: Record<string, string>,
 ): string[] {
-  let previous: Record<string, string> = {};
-  try {
-    previous = JSON.parse(fs.readFileSync(authFingerprintPath(ref), "utf-8"));
-  } catch { /* first run, or unreadable — treated as "no record" below */ }
+  const previous = readAuthFingerprints(ref);
 
   const stale: string[] = [];
   try {
@@ -866,6 +922,10 @@ export function reconcileAuthProfileStore(
       dropReplacedForReimport(ref, agent, profiles, fingerprints, previous);
     }
   } catch (err) {
+    if (err instanceof UnsafeGatewayPathError) {
+      console.warn(`[gateway] refused unsafe auth-store path for ${refLabel(ref)}:`, err.message);
+      throw err;
+    }
     // A malformed or unfamiliar store must not block a redeploy: the gateway
     // still boots, it just keeps serving the previous credential. Claiming we
     // handed these over would make the next reconcile read a real OAuth change
@@ -875,9 +935,7 @@ export function reconcileAuthProfileStore(
   }
 
   try {
-    const target = authFingerprintPath(ref);
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, JSON.stringify(fingerprints, null, 2));
+    writePrivateFile(authFingerprintPath(ref), JSON.stringify(fingerprints, null, 2), { mode: 0o600 });
   } catch (err) {
     console.warn(`[gateway] could not record auth fingerprints for ${refLabel(ref)}:`, err);
   }
@@ -912,7 +970,9 @@ function dropReplacedForReimport(
   if (dropped.length === 0) return;
 
   const kept = Object.fromEntries(Object.entries(stored).filter(([id]) => !dropped.includes(id)));
-  const store = new Database(path.join(getGatewayDir(ref), ...AUTH_STORES.agent.file), { fileMustExist: true });
+  const storePath = resolveSafeSqliteInRoot(getGatewayDir(ref), path.join(...AUTH_STORES.agent.file));
+  if (!storePath) return;
+  const store = new Database(storePath, { fileMustExist: true });
   try {
     const row = store.prepare(AUTH_STORES.agent.read).get() as { json: string };
     store
@@ -954,15 +1014,14 @@ export async function saveAuthProfilesOffline(
   image: string,
 ): Promise<void> {
   if (profileIds.length === 0) return;
-  const legacyFile = path.join(getGatewayDir(g), "agents", "main", "agent", "auth-profiles.json");
-  const heldFile = path.join(path.dirname(legacyFile), ".clawhuddle-auth-profiles.held");
+  const root = getGatewayDir(g);
+  const legacyRel = path.join("agents", "main", "agent", "auth-profiles.json");
+  const heldRel = path.join("agents", "main", "agent", ".clawhuddle-auth-profiles.held");
   let held = false;
   try {
-    if (fs.existsSync(legacyFile)) {
-      fs.renameSync(legacyFile, heldFile);
-      held = true;
-    }
+    held = renameInRoot(root, legacyRel, heldRel);
   } catch (err) {
+    if (err instanceof UnsafeGatewayPathError) throw err;
     console.warn(`[gateway] could not move auth-profiles.json aside for ${refLabel(g)}:`, err);
   }
   try {
@@ -970,7 +1029,7 @@ export async function saveAuthProfilesOffline(
   } finally {
     if (held) {
       try {
-        fs.renameSync(heldFile, legacyFile);
+        renameInRoot(root, heldRel, legacyRel);
       } catch (err) {
         console.warn(`[gateway] could not put auth-profiles.json back for ${refLabel(g)}:`, err);
       }
@@ -994,9 +1053,10 @@ const AUTH_SAVE_RECOVER_LOCK =
 async function runAuthSave(
   g: GatewayRow,
   image: string,
-  args: { command: string; provider: string; profileId: string; valueFile: string; agent: string | null },
+  args: { command: string; provider: string; profileId: string; hostSecretPath: string; agent: string | null },
 ): Promise<{ exitCode: number; output: string }> {
   const name = containerNameFor(g).replace(CONTAINER_PREFIX, "clawhuddle-authsave-");
+  const containerSecretPath = "/run/clawhuddle-auth-secret";
   let container: Docker.Container | undefined;
   try {
     await docker.getContainer(name).remove({ force: true }).catch(() => {}); // left by a crashed run
@@ -1009,12 +1069,18 @@ async function runAuthSave(
         AUTH_SAVE_RECOVER_LOCK +
         'if [ -n "$5" ]; then exec openclaw models auth "$1" --agent "$5" --provider "$2" --profile-id "$3" < "$4"; ' +
           'else exec openclaw models auth "$1" --provider "$2" --profile-id "$3" < "$4"; fi',
-        "sh", args.command, args.provider, args.profileId, `/root/.openclaw/${args.valueFile}`, args.agent ?? "",
+        "sh", args.command, args.provider, args.profileId, containerSecretPath, args.agent ?? "",
       ],
       Cmd: [],
       // Without this the CLI hides why it failed ("The CLI command failed.").
       Env: ["OPENCLAW_DEBUG=1"],
-      HostConfig: { Binds: [`${getHostGatewayDir(g)}:/root/.openclaw`], NetworkMode: "none" },
+      HostConfig: {
+        Binds: [
+          `${getHostGatewayDir(g)}:/root/.openclaw`,
+          `${args.hostSecretPath}:${containerSecretPath}:ro`,
+        ],
+        NetworkMode: "none",
+      },
     });
     await container.start();
     const running = container;
@@ -1060,8 +1126,10 @@ export function authOwnerAgent(config: unknown): string | null {
 
 function readAuthOwnerAgent(g: GatewayRow): string | null {
   try {
-    return authOwnerAgent(JSON.parse(fs.readFileSync(path.join(getGatewayDir(g), "openclaw.json"), "utf-8")));
-  } catch {
+    const raw = readFileInRoot(getGatewayDir(g), "openclaw.json");
+    return raw !== null ? authOwnerAgent(JSON.parse(raw)) : null;
+  } catch (err) {
+    if (err instanceof UnsafeGatewayPathError) throw err;
     return null;
   }
 }
@@ -1095,12 +1163,13 @@ async function saveEachAuthProfile(
     if (secret === null || !MANAGED_PROFILE_ID.test(profileId) || !/^[a-z0-9][a-z0-9-]*$/.test(provider)) continue;
     const command = profile.type === "token" ? "paste-token" : "paste-api-key";
 
-    const valueFile = `.clawhuddle-auth-${crypto.randomBytes(6).toString("hex")}`;
-    const hostPath = path.join(getGatewayDir(g), valueFile);
+    const dataDir = getDataDir();
+    let stagedPath: string | null = null;
     try {
-      fs.writeFileSync(hostPath, secret, { mode: 0o600 });
+      stagedPath = createPrivateTempFile(dataDir, "auth", secret, { mode: 0o600 });
+      const hostSecretPath = path.join(getHostDataDir(), path.relative(dataDir, stagedPath));
       for (;;) {
-        const run = await runAuthSave(g, image, { command, provider, profileId, valueFile, agent });
+        const run = await runAuthSave(g, image, { command, provider, profileId, hostSecretPath, agent });
         const saved = staticSecret(readAuthStoreProfiles(g, "shared")?.[profileId]) === secret;
         if (run.exitCode === 0 && saved) {
           console.log(`[gateway] ${profileId} saved into the auth store of ${refLabel(g)} (key changed in ClawHuddle)`);
@@ -1125,7 +1194,7 @@ async function saveEachAuthProfile(
     } catch (err) {
       console.warn(`[gateway] could not save ${profileId} into the auth store of ${refLabel(g)}:`, err);
     } finally {
-      fs.rmSync(hostPath, { force: true });
+      if (stagedPath) fs.rmSync(stagedPath, { force: true });
     }
   }
 }
@@ -1163,19 +1232,27 @@ function configOptionsFor(
 }
 
 // Merge into the existing openclaw.json to preserve user customizations; a
-// fresh instance (or a lost file) gets a generated one.
+// fresh instance (or a lost file) gets a generated one. Symlinks or non-regular
+// files are never followed and fail closed with UnsafeGatewayPathError.
 function writeOpenClawConfig(g: GatewayRow, options: ReturnType<typeof configOptionsFor>): void {
-  const configPath = path.join(getGatewayDir(g), "openclaw.json");
+  const root = getGatewayDir(g);
   const lockDownLegacySlack = !slackAccessMigrated(g.id);
+  const existingRaw = readFileInRoot(root, "openclaw.json");
   let config;
-  try {
-    const existing = JSON.parse(fs.readFileSync(configPath, "utf-8"));
-    config = mergeOpenClawConfig(existing, options, { lockDownLegacySlack });
-  } catch {
+  if (existingRaw !== null) {
+    try {
+      const existing = JSON.parse(existingRaw);
+      config = mergeOpenClawConfig(existing, options, { lockDownLegacySlack });
+    } catch {
+      config = generateOpenClawConfig(options);
+    }
+  } else {
     config = generateOpenClawConfig(options);
   }
-  fs.mkdirSync(path.dirname(configPath), { recursive: true });
-  fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
+  writeFileInRoot(root, "openclaw.json", JSON.stringify(config, null, 2), {
+    createDirs: true,
+    stagingBaseDir: getDataDir(),
+  });
   markSlackAccessMigrated(g.id);
   writePlatformInstructions(g);
 }
@@ -1190,11 +1267,12 @@ function writePlatformInstructions(g: GatewayRow): void {
     const notion = (secretRefsFor(g) ?? []).some((r) => r.skill === "notion");
     const gog = gogClientState(g, writeAuthProfiles(g, false).gogClient);
     const content = renderPlatformInstructions({ notion, google: gog === "injected" || gog === "member" });
-    const file = path.join(getGatewayDir(g), "workspace", PLATFORM_INSTRUCTIONS_PATH);
-    if (fs.existsSync(file) && fs.readFileSync(file, "utf-8") === content) return;
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, content);
+    const root = getGatewayDir(g);
+    const rel = path.join("workspace", PLATFORM_INSTRUCTIONS_PATH);
+    if (readFileInRoot(root, rel) === content) return;
+    writeFileInRoot(root, rel, content, { createDirs: true });
   } catch (err) {
+    if (err instanceof UnsafeGatewayPathError) throw err;
     console.warn(`[gateway] platform instructions not written for ${refLabel(g)}:`, err);
   }
 }
@@ -1246,7 +1324,15 @@ function regenerateGatewayConfig(g: GatewayRow): boolean {
  */
 export function syncAuthProfiles(orgId: string): void {
   for (const g of listOrgGateways(orgId)) {
-    if (regenerateGatewayConfig(g) && g.status === "running") void ensureGatewaySecrets(g);
+    try {
+      if (regenerateGatewayConfig(g) && g.status === "running") void ensureGatewaySecrets(g);
+    } catch (err) {
+      if (err instanceof UnsafeGatewayPathError) {
+        console.warn(`[gateway] skipped org config sync for ${refLabel(g)}: ${err.message} (${err.targetPath})`);
+        continue;
+      }
+      throw err;
+    }
   }
 }
 
@@ -1256,7 +1342,15 @@ export function syncAuthProfiles(orgId: string): void {
  */
 export function syncAuthProfilesForUser(orgId: string, userId: string): void {
   for (const g of listUserGateways(orgId, userId)) {
-    if (regenerateGatewayConfig(g) && g.status === "running") void ensureGatewaySecrets(g);
+    try {
+      if (regenerateGatewayConfig(g) && g.status === "running") void ensureGatewaySecrets(g);
+    } catch (err) {
+      if (err instanceof UnsafeGatewayPathError) {
+        console.warn(`[gateway] skipped member config sync for ${refLabel(g)}: ${err.message} (${err.targetPath})`);
+        continue;
+      }
+      throw err;
+    }
   }
 }
 
@@ -1400,6 +1494,7 @@ export async function createGateway(
   } catch (err) {
     await removeContainer(containerNameFor(g));
     fs.rmSync(getGatewayDir(g), { recursive: true, force: true });
+    fs.rmSync(getGatewayMetaDir(g), { recursive: true, force: true });
     if (g.runtime === "hermes") removeHermesManagedDir(g);
     deleteGatewayRow(g.id);
     throw err;
@@ -1483,6 +1578,7 @@ export async function removeGateway(orgId: string, gatewayId: string) {
   // Files first: the row's DB cascade cannot remove Traefik configs
   removePortForwardsForGateway(g.id);
   fs.rmSync(getGatewayDir(g), { recursive: true, force: true });
+  fs.rmSync(getGatewayMetaDir(g), { recursive: true, force: true });
   if (g.runtime === "hermes") removeHermesManagedDir(g);
   deleteGatewayRow(g.id);
 

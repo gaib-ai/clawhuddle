@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import type { Skill } from '@clawhuddle/shared';
+import { ensureDirInRoot, UnsafeGatewayPathError } from './safe-fs.js';
 
 function getDataDir(): string {
   return process.env.DATA_DIR || path.resolve('./data');
@@ -65,15 +66,16 @@ export function scanRepoForSkills(gitUrl: string): { name: string; git_path: str
   return results;
 }
 
-/** Hands a copied skill tree to the account the instance runs as. Not being root is tolerated (tests). */
+/** Hands a copied skill tree to the account the instance runs as. Never follows symlinks. */
 function chownTree(target: string, uid: number): void {
+  const st = fs.lstatSync(target);
   try {
-    fs.chownSync(target, uid, uid);
+    fs.lchownSync(target, uid, uid);
   } catch (err: any) {
     if (err?.code !== 'EPERM') throw err;
     return;
   }
-  if (!fs.lstatSync(target).isDirectory()) return;
+  if (!st.isDirectory()) return;
   for (const entry of fs.readdirSync(target)) chownTree(path.join(target, entry), uid);
 }
 
@@ -91,10 +93,13 @@ export async function installSkillsForUser(
   skills: Skill[],
   opts: { subdir?: string; uid?: number } = {},
 ): Promise<string[]> {
-  const skillsDir = path.join(getDataDir(), 'gateways', relDir, 'skills', opts.subdir ?? '');
+  const gatewayRoot = path.join(getDataDir(), 'gateways', relDir);
+  const relSkillsDir = opts.subdir ? path.join('skills', opts.subdir) : 'skills';
+  const skillsDir = ensureDirInRoot(gatewayRoot, relSkillsDir, {
+    uid: opts.uid,
+    gid: opts.uid,
+  });
   const installed: string[] = [];
-
-  fs.mkdirSync(skillsDir, { recursive: true });
 
   for (const skill of skills) {
     if (!skill.git_url || !skill.git_path) continue;
@@ -115,13 +120,25 @@ export async function installSkillsForUser(
 
     // Derive skill dir name from last segment of git_path
     const skillName = path.basename(skill.git_path);
+    if (!skillName || skillName === '.' || skillName === '..') {
+      throw new UnsafeGatewayPathError(skillName, 'invalid skill directory name');
+    }
     const destDir = path.join(skillsDir, skillName);
 
-    // Remove old version of this specific skill before copying updated version
-    if (fs.existsSync(destDir)) {
-      fs.rmSync(destDir, { recursive: true });
+    // Refuse symlinks at destDir and remove old version safely without following links.
+    let existing: fs.Stats | null = null;
+    try {
+      existing = fs.lstatSync(destDir);
+    } catch (err: any) {
+      if (err?.code !== 'ENOENT') throw err;
     }
-    fs.cpSync(srcDir, destDir, { recursive: true });
+    if (existing?.isSymbolicLink()) {
+      throw new UnsafeGatewayPathError(path.join(relSkillsDir, skillName), 'skill destination is a symlink');
+    }
+    if (existing) {
+      fs.rmSync(destDir, { recursive: true, force: true });
+    }
+    fs.cpSync(srcDir, destDir, { recursive: true, verbatimSymlinks: true });
     if (opts.uid !== undefined) chownTree(destDir, opts.uid);
     installed.push(skillName);
   }

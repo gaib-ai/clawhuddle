@@ -130,25 +130,33 @@ export function demuxDockerStream(raw: Buffer): { stdout: string; stderr: string
  * Run a command inside an instance's container and return its stdout.
  * `user` runs it as that account instead of the image's default (Hermes keeps
  * its state under the `hermes` user; a root-run CLI would leave root-owned files).
+ * `stdin` streams sensitive payloads (secrets, redirect URLs) over a non-TTY
+ * hijacked exec stream so nothing touches argv or the agent-writable mount.
  */
 export async function execInContainer(
   containerName: string,
   cmd: string[],
   timeoutMs = 10000,
-  opts: { user?: string } = {},
+  opts: { user?: string; stdin?: string | Buffer } = {},
 ): Promise<string> {
   const container = docker.getContainer(containerName);
+  const hasStdin = opts.stdin !== undefined;
   const exec = await container.exec({
     Cmd: cmd,
+    AttachStdin: hasStdin,
     AttachStdout: true,
     AttachStderr: true,
+    Tty: false,
     ...(opts.user ? { User: opts.user } : {}),
   });
-  const stream = await exec.start({});
+  const stream = await exec.start(hasStdin ? { hijack: true, stdin: true } : {});
   return new Promise<string>((resolve, reject) => {
     const chunks: Buffer[] = [];
+    const timer = setTimeout(() => reject(new Error("exec timeout")), timeoutMs);
+    timer.unref();
     stream.on("data", (chunk: Buffer) => chunks.push(chunk));
     stream.on("end", async () => {
+      clearTimeout(timer);
       try {
         const info = await exec.inspect();
         const { stdout, stderr } = demuxDockerStream(Buffer.concat(chunks));
@@ -161,7 +169,12 @@ export async function execInContainer(
         reject(err);
       }
     });
-    stream.on("error", reject);
-    setTimeout(() => reject(new Error("exec timeout")), timeoutMs).unref();
+    stream.on("error", (err: Error) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    if (hasStdin) {
+      stream.end(opts.stdin);
+    }
   });
 }

@@ -78,6 +78,15 @@ export function getGatewayDir(ref: GatewayRef): string {
   return path.join(getDataDir(), "gateways", ref.org_id, gatewayDirName(ref.user_id, ref.slot));
 }
 
+/**
+ * API-private per-gateway metadata directory (never mounted into containers).
+ * Holds platform state files (secret fingerprints, gog client fingerprint,
+ * auth-profile fingerprints) so agents cannot tamper with or symlink them.
+ */
+export function getGatewayMetaDir(ref: GatewayRef): string {
+  return path.join(getDataDir(), "gateways", ref.org_id, ".clawhuddle", gatewayDirName(ref.user_id, ref.slot));
+}
+
 export function getHostGatewayDir(ref: GatewayRef): string {
   return path.join(getHostDataDir(), "gateways", ref.org_id, gatewayDirName(ref.user_id, ref.slot));
 }

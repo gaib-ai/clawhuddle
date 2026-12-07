@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { authOwnerAgent, reconcileAuthProfileStore } from './gateway.js';
+import { authOwnerAgent, reconcileAuthProfileStore, UnsafeGatewayPathError } from './gateway.js';
 
 /**
  * The failure this guards is silent: OpenClaw's importer skips a profile id it
@@ -19,7 +19,8 @@ let dataDir: string;
 
 const agentDir = () => path.join(dataDir, 'gateways', ORG, USER, 'agents', 'main', 'agent');
 const storePath = () => path.join(agentDir(), 'openclaw-agent.sqlite');
-const fingerprintPath = () => path.join(agentDir(), '.clawhuddle-auth-fingerprints.json');
+const fingerprintPath = () => path.join(dataDir, 'gateways', ORG, '.clawhuddle', USER, 'auth-fingerprints.json');
+const legacyFingerprintPath = () => path.join(agentDir(), '.clawhuddle-auth-fingerprints.json');
 
 /** Creates the agent database with the one table reconcile touches. */
 function createStore(profiles: Record<string, unknown> | null): void {
@@ -212,7 +213,7 @@ describe('reconcileAuthProfileStore on OpenClaw 2026.11.x', () => {
     const ref = { type: 'api_key', provider: 'google', keyRef: { source: 'store', provider: 'default', id: 'GOOGLE_API_KEY' } };
     createStateStore({ 'google:manual': { type: 'api_key', provider: 'google' } });
     createStore({ 'google:manual': ref });
-    fs.writeFileSync(fingerprintPath(), JSON.stringify({ 'google:manual': 'fp-old' }));
+    fs.writeFileSync(legacyFingerprintPath(), JSON.stringify({ 'google:manual': 'fp-old' }));
 
     expect(reconcile('fp-new')).toEqual([]);
     expect(readStore()['google:manual']).toEqual(ref);
@@ -240,6 +241,47 @@ describe('reconcileAuthProfileStore on OpenClaw 2026.11.x', () => {
     new Database(statePath()).close();
     expect(reconcileAuthProfileStore(REF, { 'google:manual': apiKey('k') }, { 'google:manual': 'fp' })).toEqual([]);
     expect(JSON.parse(fs.readFileSync(fingerprintPath(), 'utf-8'))).toEqual({ 'google:manual': 'fp' });
+  });
+
+  it('refuses symlinked SQLite auth stores and WAL sidecars without touching victim databases (vuln-0029)', () => {
+    // Prepare a victim SQLite DB outside this gateway root.
+    const victimDbPath = path.join(dataDir, 'victim-agent.sqlite');
+    const vdb = new Database(victimDbPath);
+    vdb.exec('CREATE TABLE auth_profile_store (store_key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at_ms INTEGER NOT NULL)');
+    vdb.prepare('INSERT INTO auth_profile_store VALUES (?, ?, 1)').run(
+      'default',
+      JSON.stringify({ version: 1, profiles: { 'openai:oauth': oauth({ refresh: 'victim-refresh' }) } }),
+    );
+    vdb.close();
+
+    // Symlink openclaw-agent.sqlite -> victimDbPath.
+    fs.mkdirSync(agentDir(), { recursive: true });
+    fs.symlinkSync(victimDbPath, storePath());
+    expect(() => reconcileAuthProfileStore(REF, { 'openai:oauth': oauth() }, { 'openai:oauth': 'fp-new' }))
+      .toThrow(UnsafeGatewayPathError);
+
+    // Victim DB must remain completely untouched.
+    const check = new Database(victimDbPath, { readonly: true });
+    const row = check.prepare("SELECT value_json FROM auth_profile_store WHERE store_key = 'default'").get() as { value_json: string };
+    check.close();
+    expect(JSON.parse(row.value_json).profiles['openai:oauth'].refresh).toBe('victim-refresh');
+
+    // Also test a symlinked WAL sidecar next to a real state DB.
+    fs.rmSync(storePath());
+    createStateStore({ 'google:manual': apiKey('AIza-old') });
+    fs.symlinkSync(victimDbPath, `${statePath()}-wal`);
+    expect(() => reconcileAuthProfileStore(REF, { 'google:manual': apiKey('AIza-new') }, { 'google:manual': 'fp-new' }))
+      .toThrow(UnsafeGatewayPathError);
+  });
+
+  it('ignores tampered in-mount legacy fingerprints once private metadata exists', () => {
+    createStore({ 'openai:oauth': oauth({ refresh: 'refresh-live' }) });
+    reconcileAuthProfileStore(REF, { 'openai:oauth': oauth() }, { 'openai:oauth': 'fp-a' });
+    // Attacker writes a fake legacy file inside the mount attempting to trigger drop/re-import.
+    fs.writeFileSync(legacyFingerprintPath(), JSON.stringify({ 'openai:oauth': 'fp-tampered' }));
+    reconcileAuthProfileStore(REF, { 'openai:oauth': oauth() }, { 'openai:oauth': 'fp-a' });
+    // Private fingerprint still matches 'fp-a', so the profile is NOT dropped.
+    expect(readStore()['openai:oauth'].refresh).toBe('refresh-live');
   });
 });
 
