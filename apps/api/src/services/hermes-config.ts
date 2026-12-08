@@ -405,21 +405,27 @@ export function hermesPlatformSkills(facts: { notion: boolean; google: boolean }
 
 /**
  * The org's Google OAuth client in the shape Hermes's google-workspace skill
- * loads (`{"installed": {...}}`). The key may hold the downloaded file as it
- * is, a `web` client, or a bare `{client_id, client_secret}`; the endpoints
- * are Google's fixed ones. Null when it is not a client at all.
+ * loads (`{"installed": {...}}`). Only `client_id` and `client_secret` are
+ * copied from the input; Google's OAuth endpoints are always fixed so untrusted
+ * JSON cannot redirect authorization codes or client secrets.
  */
 export function hermesGoogleClientFile(raw: string): string | null {
   let parsed: any;
   try { parsed = JSON.parse(raw); } catch { return null; }
   const client = parsed?.installed ?? parsed?.web ?? parsed;
-  if (typeof client?.client_id !== "string" || typeof client?.client_secret !== "string") return null;
+  if (
+    typeof client?.client_id !== "string" || client.client_id.length === 0 ||
+    typeof client?.client_secret !== "string" || client.client_secret.length === 0
+  ) {
+    return null;
+  }
   return JSON.stringify({
     installed: {
+      client_id: client.client_id,
+      client_secret: client.client_secret,
       auth_uri: "https://accounts.google.com/o/oauth2/auth",
       token_uri: "https://oauth2.googleapis.com/token",
       redirect_uris: ["http://localhost"],
-      ...client,
     },
   }, null, 2) + "\n";
 }

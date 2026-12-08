@@ -996,7 +996,15 @@ describe('gog OAuth client (Google Workspace)', () => {
     const setIdx = docker.execs.findIndex((c) => c[0] === 'sh' && c[2]?.includes('gog auth credentials set'));
     expect(setIdx).toBeGreaterThanOrEqual(0);
     expect(docker.execs[setIdx]).toEqual(['sh', '-c', expect.stringContaining('. /root/.openclaw/env')]);
-    expect(docker.execStdins[setIdx]).toBe(CLIENT);
+    expect(JSON.parse(docker.execStdins[setIdx]!)).toEqual({
+      installed: {
+        client_id: '123456789012-abc.apps.googleusercontent.com',
+        client_secret: 'GOCSPX-test',
+        auth_uri: 'https://accounts.google.com/o/oauth2/auth',
+        token_uri: 'https://oauth2.googleapis.com/token',
+        redirect_uris: ['http://localhost'],
+      },
+    });
     expect(docker.execs.flat().join(' ')).not.toContain('GOCSPX');
     expect(fs.existsSync(path.join(dir(), '.clawhuddle-gog-client.tmp.json'))).toBe(false);
     expect(await gogState()).toBe('injected');

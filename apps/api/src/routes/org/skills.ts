@@ -2,7 +2,7 @@ import { FastifyInstance } from 'fastify';
 import { getDb } from '../../db/index.js';
 import { v4 as uuid } from 'uuid';
 import { requireRole } from '../../middleware/auth.js';
-import { scanRepoForSkills } from '../../services/skill-installer.js';
+import { scanRepoForSkills, GitDestinationError, GitConcurrencyError } from '../../services/skill-installer.js';
 import type { CreateSkillRequest, UpdateSkillRequest, ScanRepoRequest, ImportSkillsRequest } from '@clawhuddle/shared';
 
 export async function orgSkillRoutes(app: FastifyInstance) {
@@ -30,9 +30,15 @@ export async function orgSkillRoutes(app: FastifyInstance) {
       }
 
       try {
-        const results = scanRepoForSkills(git_url);
+        const results = await scanRepoForSkills(git_url, { orgId: request.orgId! });
         return { data: results };
       } catch (err: any) {
+        if (err instanceof GitConcurrencyError) {
+          return reply.status(429).send({ error: 'too_many_requests', message: err.message });
+        }
+        if (err instanceof GitDestinationError) {
+          return reply.status(400).send({ error: 'scan_error', message: err.message });
+        }
         return reply.status(400).send({ error: 'scan_error', message: err.message });
       }
     }

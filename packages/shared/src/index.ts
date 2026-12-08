@@ -655,6 +655,10 @@ export const PROVIDER_IDS = PROVIDERS.map((p) => p.id);
 /** Providers that serve models (primary-provider candidates); excludes non-LLM kinds. */
 export const MODEL_PROVIDERS = PROVIDERS.filter((p) => (p.kind ?? 'model') === 'model');
 
+export const GOOGLE_OAUTH_AUTH_URI = 'https://accounts.google.com/o/oauth2/auth';
+export const GOOGLE_OAUTH_TOKEN_URI = 'https://oauth2.googleapis.com/token';
+export const GOOGLE_OAUTH_REDIRECT_URIS = ['http://localhost'] as const;
+
 /**
  * Parses a Google OAuth client JSON as downloaded from Google Cloud Console
  * (`{"installed": {...}}` or `{"web": {...}}`); null when it is not one.
@@ -669,6 +673,25 @@ export function parseGoogleOAuthClient(raw: string): { client_id: string; client
     }
   } catch { /* not JSON */ }
   return null;
+}
+
+/**
+ * Canonicalizes a Google OAuth client JSON by allowlisting only `client_id`
+ * and `client_secret` and pinning Google's fixed OAuth endpoints so untrusted
+ * input can never override `auth_uri`, `token_uri`, or `redirect_uris`.
+ */
+export function normalizeGoogleOAuthClient(raw: string): string | null {
+  const client = parseGoogleOAuthClient(raw);
+  if (!client) return null;
+  return JSON.stringify({
+    installed: {
+      client_id: client.client_id,
+      client_secret: client.client_secret,
+      auth_uri: GOOGLE_OAUTH_AUTH_URI,
+      token_uri: GOOGLE_OAUTH_TOKEN_URI,
+      redirect_uris: [...GOOGLE_OAUTH_REDIRECT_URIS],
+    },
+  });
 }
 
 /** Every pickable model ref across providers, in display order. */

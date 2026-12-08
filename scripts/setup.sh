@@ -7,7 +7,10 @@ echo "=== ClawHuddle Setup ==="
 command -v node >/dev/null 2>&1 || { echo "Error: Node.js is required"; exit 1; }
 command -v docker >/dev/null 2>&1 || { echo "Error: Docker is required"; exit 1; }
 
-# Create data directories
+# Create data directories with owner-only permissions on the data root
+umask 0077
+mkdir -p -m 700 data
+chmod 700 data
 mkdir -p data/skills data/users data/gateways
 
 # Copy env if not exists

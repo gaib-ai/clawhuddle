@@ -2,7 +2,7 @@ import { FastifyInstance } from 'fastify';
 import { getDb } from '../../db/index.js';
 import { v4 as uuid } from 'uuid';
 import { requireRole } from '../../middleware/auth.js';
-import { PROVIDERS, PROVIDER_IDS, parseGoogleOAuthClient, type SetApiKeyRequest, type CredentialType } from '@clawhuddle/shared';
+import { PROVIDERS, PROVIDER_IDS, parseGoogleOAuthClient, normalizeGoogleOAuthClient, type SetApiKeyRequest, type CredentialType } from '@clawhuddle/shared';
 import { syncAuthProfiles, syncAuthProfilesForUser, secretStatusFor } from '../../services/gateway.js';
 import { listMemberGateways, listOrgGateways, type GatewayRow } from '../../services/gateway-store.js';
 import type { SecretStatusEntry } from '@clawhuddle/shared';
@@ -108,11 +108,16 @@ function registerCrud(
             .send({ error: 'forbidden', message: `Provider "${provider}" is managed at the organization level only` });
         }
       }
-      if (PROVIDERS.find((p) => p.id === provider)?.kind === 'oauth-client' && !parseGoogleOAuthClient(key)) {
-        return reply.status(400).send({
-          error: 'validation',
-          message: 'Paste the whole client_secret_….json from Google Cloud Console (needs client_id and client_secret)',
-        });
+      let storedKey = key;
+      if (PROVIDERS.find((p) => p.id === provider)?.kind === 'oauth-client') {
+        const normalized = normalizeGoogleOAuthClient(key);
+        if (!normalized) {
+          return reply.status(400).send({
+            error: 'validation',
+            message: 'Paste the whole client_secret_….json from Google Cloud Console (needs client_id and client_secret)',
+          });
+        }
+        storedKey = normalized;
       }
       const ct: CredentialType =
         credentialType === 'token' ? 'token' : credentialType === 'oauth' ? 'oauth' : 'api_key';
@@ -130,7 +135,7 @@ function registerCrud(
       ).run(
         id,
         provider,
-        encodeKey(key),
+        encodeKey(storedKey),
         scope.userId === null ? 1 : 0,
         scope.orgId,
         scope.userId,
@@ -145,7 +150,7 @@ function registerCrud(
         data: {
           id,
           provider,
-          key_masked: maskKey(key),
+          key_masked: maskKey(storedKey),
           is_company_default: scope.userId === null,
           credential_type: ct,
           default_model: defaultModel || null,

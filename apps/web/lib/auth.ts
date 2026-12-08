@@ -51,19 +51,20 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
   ],
   callbacks: {
     async signIn({ user }) {
-      if (!user.email) return true;
+      if (!user.email) return false;
       try {
         const res = await fetch(`${API_URL}/api/auth/check-access?email=${encodeURIComponent(user.email)}`, {
           headers: await internalAuthHeader(),
         });
-        if (res.ok) {
-          const data = await res.json();
-          return data.allowed;
+        if (!res.ok) {
+          console.error(`[auth] check-access returned HTTP ${res.status}; denying sign-in`);
+          return false;
         }
-        // If API is unreachable, allow sign-in to avoid lockout
-        return true;
-      } catch {
-        return true;
+        const data = await res.json();
+        return data?.allowed === true;
+      } catch (err) {
+        console.error('[auth] check-access failed; denying sign-in:', err);
+        return false;
       }
     },
     async jwt({ token, user }) {

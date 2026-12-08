@@ -87,6 +87,9 @@ CREATE TABLE IF NOT EXISTS invitations (
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     expires_at DATETIME NOT NULL
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_invitations_org_email_pending
+    ON invitations(org_id, LOWER(email))
+    WHERE status = 'pending';
 
 -- Skills (org-scoped, git-backed)
 CREATE TABLE IF NOT EXISTS skills (

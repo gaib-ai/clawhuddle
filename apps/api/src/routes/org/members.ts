@@ -88,53 +88,79 @@ export async function orgMemberRoutes(app: FastifyInstance) {
       }
 
       const db = getDb();
-
-      // Check if already a member
-      const existing = db.prepare(
-        `SELECT om.id FROM org_members om
-         JOIN users u ON u.id = om.user_id
-         WHERE om.org_id = ? AND u.email = ?`
-      ).get(request.orgId!, email);
-
-      if (existing) {
-        return reply.status(409).send({ error: 'conflict', message: 'User is already a member' });
-      }
-
-      // Check for pending invitation
-      const pendingInvite = db.prepare(
-        "SELECT id FROM invitations WHERE org_id = ? AND email = ? AND status = 'pending'"
-      ).get(request.orgId!, email);
-
-      if (pendingInvite) {
-        return reply.status(409).send({ error: 'conflict', message: 'Invitation already pending for this email' });
-      }
-
-      // Enforce member limit (configurable via env var)
-      const limit = Number(process.env.MAX_MEMBERS_PER_ORG) || DEFAULT_MAX_MEMBERS;
-      const { count: currentCount } = db.prepare(
-        `SELECT COUNT(*) as count FROM (
-           SELECT user_id FROM org_members WHERE org_id = ?
-           UNION ALL
-           SELECT email FROM invitations WHERE org_id = ? AND status = 'pending'
-         )`
-      ).get(request.orgId!, request.orgId!) as { count: number };
-
-      if (currentCount >= limit) {
-        return reply.status(403).send({
-          error: 'member_limit',
-          message: `Member limit reached (${currentCount}/${limit}). Adjust MAX_MEMBERS_PER_ORG to increase.`,
-          limit,
-          current: currentCount,
-        });
-      }
-
       const id = uuid();
       const token = crypto.randomBytes(32).toString('hex');
       const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(); // 7 days
+      const limit = Number(process.env.MAX_MEMBERS_PER_ORG) || DEFAULT_MAX_MEMBERS;
 
-      db.prepare(
-        'INSERT INTO invitations (id, org_id, email, role, token, invited_by, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
-      ).run(id, request.orgId!, email, memberRole, token, request.currentUser!.id, expiresAt);
+      type InviteOutcome =
+        | { ok: true; invitation: any }
+        | { ok: false; status: number; body: Record<string, unknown> };
+
+      const createInviteTx = db.transaction((): InviteOutcome => {
+        // Check if already a member
+        const existing = db.prepare(
+          `SELECT om.id FROM org_members om
+           JOIN users u ON u.id = om.user_id
+           WHERE om.org_id = ? AND LOWER(u.email) = LOWER(?)`
+        ).get(request.orgId!, email);
+
+        if (existing) {
+          return { ok: false, status: 409, body: { error: 'conflict', message: 'User is already a member' } };
+        }
+
+        // Check for pending invitation
+        const pendingInvite = db.prepare(
+          "SELECT id FROM invitations WHERE org_id = ? AND LOWER(email) = LOWER(?) AND status = 'pending'"
+        ).get(request.orgId!, email);
+
+        if (pendingInvite) {
+          return { ok: false, status: 409, body: { error: 'conflict', message: 'Invitation already pending for this email' } };
+        }
+
+        // Enforce member limit (configurable via env var)
+        const { count: currentCount } = db.prepare(
+          `SELECT COUNT(*) as count FROM (
+             SELECT user_id FROM org_members WHERE org_id = ?
+             UNION ALL
+             SELECT email FROM invitations WHERE org_id = ? AND status = 'pending'
+           )`
+        ).get(request.orgId!, request.orgId!) as { count: number };
+
+        if (currentCount >= limit) {
+          return {
+            ok: false,
+            status: 403,
+            body: {
+              error: 'member_limit',
+              message: `Member limit reached (${currentCount}/${limit}). Adjust MAX_MEMBERS_PER_ORG to increase.`,
+              limit,
+              current: currentCount,
+            },
+          };
+        }
+
+        db.prepare(
+          'INSERT INTO invitations (id, org_id, email, role, token, invited_by, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+        ).run(id, request.orgId!, email, memberRole, token, request.currentUser!.id, expiresAt);
+
+        const invitation = db.prepare('SELECT * FROM invitations WHERE id = ?').get(id);
+        return { ok: true, invitation };
+      });
+
+      let outcome: InviteOutcome;
+      try {
+        outcome = createInviteTx.immediate();
+      } catch (err: any) {
+        if (err?.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+          return reply.status(409).send({ error: 'conflict', message: 'Invitation already pending for this email' });
+        }
+        throw err;
+      }
+
+      if (!outcome.ok) {
+        return reply.status(outcome.status).send(outcome.body);
+      }
 
       // Send invitation email (non-blocking — don't fail the API if email fails)
       const org = db.prepare('SELECT name FROM organizations WHERE id = ?').get(request.orgId!) as any;
@@ -148,8 +174,7 @@ export async function orgMemberRoutes(app: FastifyInstance) {
         console.error('[email] Failed to send invitation:', err);
       });
 
-      const invitation = db.prepare('SELECT * FROM invitations WHERE id = ?').get(id);
-      return reply.status(201).send({ data: invitation });
+      return reply.status(201).send({ data: outcome.invitation });
     }
   );
 
@@ -179,15 +204,14 @@ export async function orgMemberRoutes(app: FastifyInstance) {
       const { id } = request.params;
       const db = getDb();
 
-      const invitation = db.prepare(
-        "SELECT * FROM invitations WHERE id = ? AND org_id = ? AND status = 'pending'"
-      ).get(id, request.orgId!) as any;
+      const result = db.prepare(
+        "UPDATE invitations SET status = 'expired' WHERE id = ? AND org_id = ? AND status = 'pending'"
+      ).run(id, request.orgId!);
 
-      if (!invitation) {
+      if (result.changes === 0) {
         return reply.status(404).send({ error: 'not_found', message: 'Invitation not found' });
       }
 
-      db.prepare("UPDATE invitations SET status = 'expired' WHERE id = ?").run(id);
       return { data: { id, cancelled: true } };
     }
   );

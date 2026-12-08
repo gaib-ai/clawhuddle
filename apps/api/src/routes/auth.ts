@@ -1,9 +1,51 @@
 import { FastifyInstance } from 'fastify';
+import type Database from 'better-sqlite3';
 import { getDb } from '../db/index.js';
 import { v4 as uuid } from 'uuid';
-import type { AcceptInviteRequest } from '@clawhuddle/shared';
+import { DEFAULT_MAX_MEMBERS, type AcceptInviteRequest } from '@clawhuddle/shared';
 import { authPlugin, requireInternal } from '../middleware/auth.js';
 import { ROLES } from './org/members.js';
+
+export function parseAllowedDomains(raw: string | undefined = process.env.ALLOWED_DOMAIN): string[] {
+  if (!raw) return [];
+  return raw
+    .split(',')
+    .map((d) => d.trim().toLowerCase().replace(/^@/, ''))
+    .filter((d) => d.length > 0);
+}
+
+/**
+ * Shared server-side sign-in access policy combining `ALLOWED_DOMAIN` and
+ * database `access_allowlist` rows. When neither is configured, registration
+ * is intentionally open.
+ */
+export function isEmailAllowed(db: Database.Database, email: string): boolean {
+  const normalizedEmail = email.toLowerCase().trim();
+  const parts = normalizedEmail.split('@');
+  if (parts.length !== 2 || !parts[0] || !parts[1] || /\s/.test(normalizedEmail)) {
+    return false;
+  }
+  const domain = parts[1];
+
+  const envDomains = parseAllowedDomains();
+  const rules = db.prepare('SELECT type, value FROM access_allowlist').all() as { type: string; value: string }[];
+
+  // No rules and no ALLOWED_DOMAIN = open registration
+  if (rules.length === 0 && envDomains.length === 0) {
+    return true;
+  }
+
+  if (envDomains.includes(domain)) {
+    return true;
+  }
+
+  return rules.some((rule) => {
+    const val = rule.value.toLowerCase().trim();
+    if (rule.type === 'email') return val === normalizedEmail;
+    if (rule.type === 'domain') return domain === val;
+    return false;
+  });
+}
 
 export async function authRoutes(app: FastifyInstance) {
   // Check if an email is allowed to sign in (internal — called by NextAuth signIn callback)
@@ -17,23 +59,7 @@ export async function authRoutes(app: FastifyInstance) {
       }
 
       const db = getDb();
-      const rules = db.prepare('SELECT type, value FROM access_allowlist').all() as { type: string; value: string }[];
-
-      // No rules = open registration
-      if (rules.length === 0) {
-        return { allowed: true };
-      }
-
-      const normalizedEmail = email.toLowerCase().trim();
-      const domain = normalizedEmail.split('@')[1];
-
-      const allowed = rules.some((rule) => {
-        if (rule.type === 'email') return rule.value === normalizedEmail;
-        if (rule.type === 'domain') return domain === rule.value;
-        return false;
-      });
-
-      return { allowed };
+      return { allowed: isEmailAllowed(db, email) };
     }
   );
 
@@ -48,6 +74,10 @@ export async function authRoutes(app: FastifyInstance) {
       }
 
       const db = getDb();
+      if (!isEmailAllowed(db, email)) {
+        return reply.status(403).send({ error: 'forbidden', message: 'Access denied' });
+      }
+
       let user = db.prepare('SELECT * FROM users WHERE email = ?').get(email) as any;
 
       if (!user) {
@@ -154,60 +184,97 @@ export async function authRoutes(app: FastifyInstance) {
         }
 
         const db = getDb();
-        const invitation = db.prepare(
-          "SELECT * FROM invitations WHERE token = ? AND status = 'pending'"
-        ).get(token) as any;
+        const limit = Number(process.env.MAX_MEMBERS_PER_ORG) || DEFAULT_MAX_MEMBERS;
 
-        if (!invitation) {
-          return reply.status(404).send({ error: 'not_found', message: 'Invitation not found or already used' });
+        type AcceptOutcome = { status: number; body: Record<string, unknown> };
+
+        const acceptTx = db.transaction((): AcceptOutcome => {
+          const invitation = db.prepare(
+            "SELECT * FROM invitations WHERE token = ? AND status = 'pending'"
+          ).get(token) as any;
+
+          if (!invitation) {
+            return { status: 404, body: { error: 'not_found', message: 'Invitation not found or already used' } };
+          }
+
+          if (new Date(invitation.expires_at) < new Date()) {
+            db.prepare("UPDATE invitations SET status = 'expired' WHERE id = ? AND status = 'pending'").run(invitation.id);
+            return { status: 410, body: { error: 'expired', message: 'Invitation has expired' } };
+          }
+
+          if (invitation.email.toLowerCase() !== user.email.toLowerCase()) {
+            return { status: 403, body: { error: 'forbidden', message: 'Invitation is for a different email' } };
+          }
+
+          // Re-check the invite now, not just when it was sent: invitations from
+          // before roles were validated can carry any role (including owner from an
+          // admin), and the inviter may since have been demoted or removed. The
+          // inviter must still be allowed to send this invite: an active owner or
+          // admin, and an owner for owner invites.
+          const inviter = db.prepare(
+            "SELECT role FROM org_members WHERE org_id = ? AND user_id = ? AND status = 'active'"
+          ).get(invitation.org_id, invitation.invited_by) as { role: string } | undefined;
+          const inviterCanInvite =
+            inviter?.role === 'owner' || (inviter?.role === 'admin' && invitation.role !== 'owner');
+          if (!ROLES.includes(invitation.role) || !inviterCanInvite) {
+            db.prepare("UPDATE invitations SET status = 'expired' WHERE id = ? AND status = 'pending'").run(invitation.id);
+            return {
+              status: 403,
+              body: {
+                error: 'forbidden',
+                message: 'This invitation is no longer valid. Ask an owner of the organization to invite you again.',
+              },
+            };
+          }
+
+          // Check if already a member
+          const existing = db.prepare(
+            'SELECT id FROM org_members WHERE org_id = ? AND user_id = ?'
+          ).get(invitation.org_id, userId);
+
+          if (existing) {
+            db.prepare("UPDATE invitations SET status = 'accepted' WHERE id = ? AND status = 'pending'").run(invitation.id);
+            return { status: 200, body: { data: { org_id: invitation.org_id, already_member: true } } };
+          }
+
+          // Recheck active member limit atomically so previously over-issued invitations cannot exceed the cap.
+          const { count: activeCount } = db.prepare(
+            'SELECT COUNT(*) as count FROM org_members WHERE org_id = ?'
+          ).get(invitation.org_id) as { count: number };
+          if (activeCount >= limit) {
+            return {
+              status: 403,
+              body: {
+                error: 'member_limit',
+                message: `Member limit reached (${activeCount}/${limit}). Adjust MAX_MEMBERS_PER_ORG to increase.`,
+                limit,
+                current: activeCount,
+              },
+            };
+          }
+
+          // Atomically claim the pending invitation before inserting the membership.
+          const claimed = db.prepare(
+            "UPDATE invitations SET status = 'accepted' WHERE id = ? AND status = 'pending'"
+          ).run(invitation.id);
+          if (claimed.changes !== 1) {
+            return { status: 404, body: { error: 'not_found', message: 'Invitation not found or already used' } };
+          }
+
+          // Create membership
+          const memberId = uuid();
+          db.prepare(
+            'INSERT INTO org_members (id, org_id, user_id, role) VALUES (?, ?, ?, ?)'
+          ).run(memberId, invitation.org_id, userId, invitation.role);
+
+          return { status: 200, body: { data: { org_id: invitation.org_id, member_id: memberId } } };
+        });
+
+        const outcome = acceptTx.immediate();
+        if (outcome.status === 200) {
+          return outcome.body;
         }
-
-        if (new Date(invitation.expires_at) < new Date()) {
-          db.prepare("UPDATE invitations SET status = 'expired' WHERE id = ?").run(invitation.id);
-          return reply.status(410).send({ error: 'expired', message: 'Invitation has expired' });
-        }
-
-        if (invitation.email !== user.email) {
-          return reply.status(403).send({ error: 'forbidden', message: 'Invitation is for a different email' });
-        }
-
-        // Re-check the invite now, not just when it was sent: invitations from
-        // before roles were validated can carry any role (including owner from an
-        // admin), and the inviter may since have been demoted or removed. The
-        // inviter must still be allowed to send this invite: an active owner or
-        // admin, and an owner for owner invites.
-        const inviter = db.prepare(
-          "SELECT role FROM org_members WHERE org_id = ? AND user_id = ? AND status = 'active'"
-        ).get(invitation.org_id, invitation.invited_by) as { role: string } | undefined;
-        const inviterCanInvite =
-          inviter?.role === 'owner' || (inviter?.role === 'admin' && invitation.role !== 'owner');
-        if (!ROLES.includes(invitation.role) || !inviterCanInvite) {
-          db.prepare("UPDATE invitations SET status = 'expired' WHERE id = ?").run(invitation.id);
-          return reply.status(403).send({
-            error: 'forbidden',
-            message: 'This invitation is no longer valid. Ask an owner of the organization to invite you again.',
-          });
-        }
-
-        // Check if already a member
-        const existing = db.prepare(
-          'SELECT id FROM org_members WHERE org_id = ? AND user_id = ?'
-        ).get(invitation.org_id, userId);
-
-        if (existing) {
-          db.prepare("UPDATE invitations SET status = 'accepted' WHERE id = ?").run(invitation.id);
-          return { data: { org_id: invitation.org_id, already_member: true } };
-        }
-
-        // Create membership
-        const memberId = uuid();
-        db.prepare(
-          'INSERT INTO org_members (id, org_id, user_id, role) VALUES (?, ?, ?, ?)'
-        ).run(memberId, invitation.org_id, userId, invitation.role);
-
-        db.prepare("UPDATE invitations SET status = 'accepted' WHERE id = ?").run(invitation.id);
-
-        return { data: { org_id: invitation.org_id, member_id: memberId } };
+        return reply.status(outcome.status).send(outcome.body);
       }
     );
   });

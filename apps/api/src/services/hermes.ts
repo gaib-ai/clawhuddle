@@ -91,7 +91,11 @@ const getHostHermesManagedDir = (ref: GatewayRef) => path.join(getHostDataDir(),
 
 /** Atomic write for API-private managed files (`getHermesManagedDir`), never following symlinks. */
 function writeManagedIfChanged(file: string, content: string, mode: number, uid: number, gid: number): boolean {
-  return writePrivateFile(file, content, { mode, dirMode: 0o755, uid, gid });
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o750 });
+  try { fs.chmodSync(dir, 0o750); } catch { /* ignore */ }
+  try { fs.chownSync(dir, 0, HERMES_UID); } catch (err: any) { if (err?.code !== "EPERM") throw err; }
+  return writePrivateFile(file, content, { mode, dirMode: 0o750, uid, gid });
 }
 
 /** Safe write inside the untrusted Hermes home mount (`getGatewayDir`), rejecting symlinks. */

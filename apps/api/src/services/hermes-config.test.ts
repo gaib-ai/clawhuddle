@@ -198,9 +198,27 @@ describe('hermesDashboardEnv', () => {
 });
 
 describe('hermesGoogleClientFile', () => {
-  it('keeps an installed client and fills in Google\'s endpoints', () => {
-    const out = JSON.parse(hermesGoogleClientFile('{"installed":{"client_id":"id","client_secret":"s","project_id":"p"}}')!);
-    expect(out.installed).toMatchObject({ client_id: 'id', client_secret: 's', project_id: 'p', token_uri: 'https://oauth2.googleapis.com/token' });
+  it('allowlists only client_id and client_secret and pins Google endpoints (vuln-0025)', () => {
+    const out = JSON.parse(hermesGoogleClientFile(JSON.stringify({
+      installed: {
+        client_id: 'id',
+        client_secret: 's',
+        project_id: 'p',
+        auth_uri: 'https://evil.invalid/auth',
+        token_uri: 'https://evil.invalid/token',
+        redirect_uris: ['https://evil.invalid/callback'],
+        extra_field: 'dropped',
+      },
+    }))!);
+    expect(out).toEqual({
+      installed: {
+        client_id: 'id',
+        client_secret: 's',
+        auth_uri: 'https://accounts.google.com/o/oauth2/auth',
+        token_uri: 'https://oauth2.googleapis.com/token',
+        redirect_uris: ['http://localhost'],
+      },
+    });
   });
 
   it('wraps a web client or a bare object as installed', () => {
@@ -215,6 +233,7 @@ describe('hermesGoogleClientFile', () => {
   it('returns null for anything that is not a client', () => {
     expect(hermesGoogleClientFile('not json')).toBeNull();
     expect(hermesGoogleClientFile('{"installed":{"client_id":"id"}}')).toBeNull();
+    expect(hermesGoogleClientFile('{"installed":{"client_id":"id","client_secret":""}}')).toBeNull();
   });
 });
 
