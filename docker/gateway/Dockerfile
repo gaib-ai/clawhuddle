@@ -34,7 +34,7 @@ ENV GH_CONFIG_DIR=/root/.openclaw/gh \
     GOG_HOME=/root/.openclaw/gog
 # npm 11.19+ skips dependency install scripts unless allowed; these are the ones
 # openclaw 2026.11.x pulls in (earlier images ran them by default).
-RUN npm install -g --allow-scripts=openclaw,esbuild,protobufjs,@google/genai openclaw@2026.11.10
+RUN npm install -g --allow-scripts=openclaw,esbuild,protobufjs,@google/genai openclaw@2026.12.4
 # Chromium for OpenClaw's browser tool. OpenClaw drives it over CDP through the
 # playwright-core it bundles, so install the matching build with that CLI (same
 # step as the official image's OPENCLAW_INSTALL_BROWSER). It lives inside the
