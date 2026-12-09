@@ -257,6 +257,7 @@ export interface OpenClawConfig {
         input?: string[];
         cost?: { input: number; output: number; cacheRead: number; cacheWrite: number };
         contextWindow: number;
+        contextTokens?: number;
         maxTokens: number;
         compat?: { maxTokensField?: 'max_tokens' | 'max_completion_tokens' };
       }[];
@@ -335,6 +336,14 @@ export interface OpenClawConfig {
 
 /** What the platform writes into `agents.defaults.heartbeat` (OpenClaw before 2026.11.5 only). */
 const PLATFORM_HEARTBEAT = { isolatedSession: true } as const;
+
+/**
+ * Effective context-token cap so OpenClaw's auto-compaction fires at 400k tokens
+ * on 1M-context models. OpenClaw computes the threshold as
+ * `min(contextTokens - 20_000, floor(contextTokens * 0.75))` (no direct
+ * compaction-threshold key exists), so 533,334 yields floor(533_334 * 0.75) = 400,000.
+ */
+export const AUTOCOMPACT_CONTEXT_TOKENS = Math.ceil(400_000 / 0.75);
 
 /**
  * The OpenClaw version whose config format generateOpenClawConfig writes, and
@@ -609,6 +618,13 @@ export function generateOpenClawConfig(options: {
       { id: 'gemini-4-argon', name: 'Gemini 4 Argon', reasoning: true, input: ['text', 'image'], contextWindow: 1048576, maxTokens: 32768 },
     ],
   };
+  for (const provider of Object.values(customProviders)) {
+    for (const model of provider.models) {
+      if (model.contextWindow > AUTOCOMPACT_CONTEXT_TOKENS && model.contextTokens === undefined) {
+        model.contextTokens = AUTOCOMPACT_CONTEXT_TOKENS;
+      }
+    }
+  }
   if (Object.keys(customProviders).length > 0) {
     config.models = { providers: customProviders };
   }
