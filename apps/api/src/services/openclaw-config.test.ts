@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { AUTOCOMPACT_CONTEXT_TOKENS, generateOpenClawConfig, mergeOpenClawConfig } from './openclaw-config.js';
+import { AUTO_COMPACT_TOKENS, DEFAULT_CONTEXT_TOKENS, generateOpenClawConfig, mergeOpenClawConfig } from './openclaw-config.js';
 import { PROVIDERS } from '@clawhuddle/shared';
 
 const base = {
@@ -511,9 +511,10 @@ describe('platform instructions hook (2026-11-13)', () => {
 });
 
 describe('auto-compaction threshold (400k)', () => {
-  it('caps contextTokens at 533,334 (75% = 400k) on all >533k-window models without touching smaller ones', () => {
-    expect(AUTOCOMPACT_CONTEXT_TOKENS).toBe(533_334);
-    expect(Math.floor(AUTOCOMPACT_CONTEXT_TOKENS * 0.75)).toBe(400_000);
+  it('caps contextTokens at 470,589 (85% = 400k) on all >470k-window models without touching smaller ones', () => {
+    expect(AUTO_COMPACT_TOKENS).toBe(400_000);
+    expect(DEFAULT_CONTEXT_TOKENS).toBe(470_589);
+    expect(Math.floor(DEFAULT_CONTEXT_TOKENS * 0.85)).toBe(AUTO_COMPACT_TOKENS);
 
     const cfg = generateOpenClawConfig({
       ...base,
@@ -523,8 +524,8 @@ describe('auto-compaction threshold (400k)', () => {
 
     for (const providerName of ['google', 'tokenkiosk', 'claw'] as const) {
       for (const model of providers[providerName].models) {
-        if (model.contextWindow > AUTOCOMPACT_CONTEXT_TOKENS) {
-          expect(model.contextTokens, `${providerName}/${model.id}`).toBe(AUTOCOMPACT_CONTEXT_TOKENS);
+        if (model.contextWindow > DEFAULT_CONTEXT_TOKENS) {
+          expect(model.contextTokens, `${providerName}/${model.id}`).toBe(DEFAULT_CONTEXT_TOKENS);
         } else {
           expect(model.contextTokens, `${providerName}/${model.id}`).toBeUndefined();
         }
@@ -538,7 +539,7 @@ describe('auto-compaction threshold (400k)', () => {
     for (const m of existing.models.providers.google.models) delete m.contextTokens;
 
     const merged = mergeOpenClawConfig(existing, base);
-    expect(merged.models!.providers.tokenkiosk.models.find((m) => m.id === 'claude-sonnet-5')?.contextTokens).toBe(533_334);
-    expect(merged.models!.providers.google.models.find((m) => m.id === 'gemini-4-hydrogen')?.contextTokens).toBe(533_334);
+    expect(merged.models!.providers.tokenkiosk.models.find((m) => m.id === 'claude-sonnet-5')?.contextTokens).toBe(DEFAULT_CONTEXT_TOKENS);
+    expect(merged.models!.providers.google.models.find((m) => m.id === 'gemini-4-hydrogen')?.contextTokens).toBe(DEFAULT_CONTEXT_TOKENS);
   });
 });

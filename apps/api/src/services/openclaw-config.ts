@@ -257,6 +257,7 @@ export interface OpenClawConfig {
         input?: string[];
         cost?: { input: number; output: number; cacheRead: number; cacheWrite: number };
         contextWindow: number;
+        /** Effective context budget (≤ contextWindow). Drives OpenClaw's auto-compaction threshold (85%). */
         contextTokens?: number;
         maxTokens: number;
         compat?: { maxTokensField?: 'max_tokens' | 'max_completion_tokens' };
@@ -338,14 +339,6 @@ export interface OpenClawConfig {
 const PLATFORM_HEARTBEAT = { isolatedSession: true } as const;
 
 /**
- * Effective context-token cap so OpenClaw's auto-compaction fires at 400k tokens
- * on 1M-context models. OpenClaw computes the threshold as
- * `min(contextTokens - 20_000, floor(contextTokens * 0.75))` (no direct
- * compaction-threshold key exists), so 533,334 yields floor(533_334 * 0.75) = 400,000.
- */
-export const AUTOCOMPACT_CONTEXT_TOKENS = Math.ceil(400_000 / 0.75);
-
-/**
  * The OpenClaw version whose config format generateOpenClawConfig writes, and
  * the stamp a fresh config carries until Doctor takes `meta` over.
  *
@@ -384,6 +377,18 @@ export function heartbeatConfigRetired(config: Record<string, unknown>): boolean
  * consistently no matter which keys happen to exist.
  */
 export const DEFAULT_PRIMARY = 'google/gemini-3.8-flash';
+
+/**
+ * Target token count where auto-compaction fires on 1M-window models.
+ * OpenClaw triggers compaction at min(contextTokens - reserveTokensFloor,
+ * floor(contextTokens * 0.85)) with a 20k default reserve floor, so setting
+ * contextTokens = ceil(400_000 / 0.85) = 470_589 fires auto-compaction right
+ * at 400k tokens instead of ~891k (85% of 1M). Smaller-window models keep
+ * their natural contextWindow. Hermes uses AUTO_COMPACT_TOKENS directly via
+ * compression.threshold_tokens.
+ */
+export const AUTO_COMPACT_TOKENS = 400_000;
+export const DEFAULT_CONTEXT_TOKENS = Math.ceil(AUTO_COMPACT_TOKENS / 0.85);
 
 type Provider = (typeof PROVIDERS)[number];
 
@@ -620,8 +625,8 @@ export function generateOpenClawConfig(options: {
   };
   for (const provider of Object.values(customProviders)) {
     for (const model of provider.models) {
-      if (model.contextWindow > AUTOCOMPACT_CONTEXT_TOKENS && model.contextTokens === undefined) {
-        model.contextTokens = AUTOCOMPACT_CONTEXT_TOKENS;
+      if (model.contextWindow > DEFAULT_CONTEXT_TOKENS && model.contextTokens === undefined) {
+        model.contextTokens = DEFAULT_CONTEXT_TOKENS;
       }
     }
   }

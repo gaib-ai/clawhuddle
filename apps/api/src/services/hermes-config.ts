@@ -12,7 +12,7 @@
  */
 import crypto from "node:crypto";
 import { PROVIDERS, hermesModelRef } from "@clawhuddle/shared";
-import { resolvePrimaryModel, type ChannelTokens } from "./openclaw-config.js";
+import { AUTO_COMPACT_TOKENS, resolvePrimaryModel, type ChannelTokens } from "./openclaw-config.js";
 
 type Provider = (typeof PROVIDERS)[number];
 
@@ -227,6 +227,7 @@ function hermesModelConfig(options: {
     // dashboard cannot be combined with the platform's provider.
     model: { provider: first.provider, default: first.model, base_url: "" },
     fallback_providers: rest,
+    compression: { threshold_tokens: AUTO_COMPACT_TOKENS },
   };
   if (Object.keys(providers).length > 0) config.providers = providers;
   return { config, primary: `${first.provider}/${first.model}` };

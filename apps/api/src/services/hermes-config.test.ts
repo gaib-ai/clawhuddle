@@ -24,6 +24,7 @@ describe('buildHermesManaged', () => {
     expect(m.config).toEqual({
       model: { provider: 'gemini', default: 'gemini-3.8-flash', base_url: '' },
       fallback_providers: [],
+      compression: { threshold_tokens: 400_000 },
     });
   });
 
