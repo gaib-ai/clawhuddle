@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useSession } from 'next-auth/react';
 import { useToast } from '@/components/ui/toast';
 import { useConfirm } from '@/components/ui/confirm-dialog';
@@ -51,6 +52,21 @@ export function GoogleConnect({ gatewayId, orgFetch, singleAccount = false }: { 
     const id = setInterval(() => { void load(); }, 10000);
     return () => clearInterval(id);
   }, [info?.readiness, load]);
+
+  const closeModal = useCallback(() => {
+    if (busy) return;
+    setStep('idle');
+    setError('');
+  }, [busy]);
+
+  useEffect(() => {
+    if (step === 'idle') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closeModal();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [step, closeModal]);
 
   if (!info || info.readiness === 'no-client') return null;
 
@@ -125,11 +141,11 @@ export function GoogleConnect({ gatewayId, orgFetch, singleAccount = false }: { 
   };
 
   const muted = { color: 'var(--text-tertiary)' };
-  const input = {
-    background: 'var(--bg-secondary)',
-    border: '1px solid var(--border-primary)',
-    color: 'var(--text-primary)',
-  };
+  const loopbackHost = singleAccount ? 'http://localhost' : 'http://127.0.0.1';
+  const loopbackPlaceholder = singleAccount
+    ? 'http://localhost:1/?state=…&code=…'
+    : 'http://127.0.0.1:…/oauth2/callback?state=…&code=…';
+
   const smallBtn = (label: string, onClick: () => void, disabled = false, primary = false) => (
     <button
       onClick={onClick}
@@ -143,11 +159,240 @@ export function GoogleConnect({ gatewayId, orgFetch, singleAccount = false }: { 
     </button>
   );
 
+  const modal = step !== 'idle' && typeof document !== 'undefined' ? createPortal(
+    <>
+      <div
+        style={{
+          position: 'fixed',
+          inset: 0,
+          zIndex: 9998,
+          background: 'rgba(0, 0, 0, 0.6)',
+          backdropFilter: 'blur(4px)',
+          animation: 'fade-in 0.15s ease-out',
+        }}
+        onClick={closeModal}
+      />
+      <div
+        className="modal-frame"
+        style={{
+          position: 'fixed',
+          inset: 0,
+          zIndex: 9999,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          overflowY: 'auto',
+          pointerEvents: 'none',
+        }}
+      >
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="google-connect-modal-title"
+          className="modal-card"
+          style={{
+            background: 'var(--bg-secondary)',
+            border: '1px solid var(--border-primary)',
+            borderRadius: 14,
+            boxShadow: '0 16px 48px rgba(0, 0, 0, 0.6)',
+            width: '100%',
+            maxWidth: 460,
+            margin: 'auto',
+            pointerEvents: 'auto',
+            animation: 'dialog-enter 0.2s ease-out',
+          }}
+        >
+          <div className="flex items-start justify-between gap-3 mb-3">
+            <div>
+              <div className="flex items-center gap-2 mb-1">
+                <span
+                  className="text-[11px] font-medium px-2 py-0.5 rounded-full"
+                  style={{ background: 'var(--accent-muted)', color: 'var(--accent-text)' }}
+                >
+                  Step {step === 'email' ? '1' : '2'} of 2
+                </span>
+              </div>
+              <h3
+                id="google-connect-modal-title"
+                className="text-base font-semibold"
+                style={{ color: 'var(--text-primary)' }}
+              >
+                {step === 'email' ? 'Connect Google account' : 'Paste the redirect URL'}
+              </h3>
+            </div>
+            <button
+              onClick={closeModal}
+              disabled={busy}
+              className="text-xl leading-none w-9 h-9 -mr-2 -mt-1 flex items-center justify-center rounded-md shrink-0 disabled:opacity-50"
+              style={{ color: 'var(--text-tertiary)' }}
+              aria-label="Close"
+            >
+              &times;
+            </button>
+          </div>
+
+          {step === 'email' ? (
+            <>
+              <p className="text-xs leading-relaxed mb-4" style={{ color: 'var(--text-secondary)' }}>
+                Which Google account should your assistant use? Sign in with the same account in the Google tab that opens next.
+              </p>
+
+              <label className="block mb-4">
+                <span className="block text-xs font-medium mb-1.5" style={{ color: 'var(--text-secondary)' }}>
+                  Google email
+                </span>
+                <input
+                  autoFocus
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter' && email.trim() && !busy) void openGoogle(); }}
+                  type="email"
+                  placeholder="you@company.com"
+                  className="w-full px-3 py-2.5 text-sm rounded-lg"
+                />
+              </label>
+
+              <div
+                className="rounded-lg p-3 mb-5 text-xs leading-relaxed"
+                style={{
+                  background: 'var(--bg-tertiary)',
+                  border: '1px solid var(--border-subtle)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                <span className="font-medium" style={{ color: 'var(--text-primary)' }}>Heads up:</span>{' '}
+                After approving in Google, the tab will end on a <code className="font-mono text-[11px] px-1 py-0.5 rounded" style={{ background: 'var(--bg-secondary)', color: 'var(--text-primary)' }}>{loopbackHost}</code> page
+                that says &ldquo;This site can&rsquo;t be reached&rdquo;. That is normal &mdash; you&rsquo;ll paste that URL in the next step.
+              </div>
+
+              {error && <p className="text-xs mb-4" style={{ color: 'var(--red)' }}>{error}</p>}
+
+              <div className="flex gap-2 justify-end">
+                <button
+                  onClick={closeModal}
+                  disabled={busy}
+                  className="max-sm:flex-1 px-4 py-2.5 sm:py-2 rounded-lg text-xs font-medium transition-colors disabled:opacity-50"
+                  style={{ background: 'var(--bg-tertiary)', color: 'var(--text-secondary)', border: '1px solid var(--border-primary)' }}
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={openGoogle}
+                  disabled={!email.trim() || busy}
+                  className="max-sm:flex-1 px-4 py-2.5 sm:py-2 rounded-lg text-xs font-medium transition-colors disabled:opacity-50"
+                  style={{ background: 'var(--accent)', color: 'var(--text-inverse)' }}
+                >
+                  {busy ? 'Opening…' : 'Open Google sign-in'}
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <div
+                className="rounded-xl p-3.5 mb-4"
+                style={{
+                  background: 'var(--yellow-muted)',
+                  border: '1px solid rgba(251, 191, 36, 0.28)',
+                }}
+              >
+                <div className="flex items-start gap-2.5">
+                  <svg
+                    className="w-4 h-4 mt-0.5 shrink-0"
+                    style={{ color: 'var(--yellow)' }}
+                    viewBox="0 0 20 20"
+                    fill="currentColor"
+                    aria-hidden="true"
+                  >
+                    <path
+                      fillRule="evenodd"
+                      d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7-4a1 1 0 11-2 0 1 1 0 012 0zM9 9a.75.75 0 000 1.5h.253a.25.25 0 01.244.304l-.459 2.066A1.75 1.75 0 0010.747 15H11a.75.75 0 000-1.5h-.253a.25.25 0 01-.244-.304l.459-2.066A1.75 1.75 0 009.253 9H9z"
+                      clipRule="evenodd"
+                    />
+                  </svg>
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold mb-1.5" style={{ color: 'var(--text-primary)' }}>
+                      Seeing <code className="font-mono">{loopbackHost}</code> (&ldquo;This site can&rsquo;t be reached&rdquo;) is normal
+                    </p>
+                    <ol className="text-xs leading-relaxed space-y-1 list-decimal list-inside" style={{ color: 'var(--text-secondary)' }}>
+                      <li>
+                        Approve access for <span className="font-medium" style={{ color: 'var(--text-primary)' }}>{email.trim()}</span> in the Google tab.
+                      </li>
+                      <li>
+                        Google will land on a page that won&rsquo;t load starting with <code className="font-mono text-[11px]" style={{ color: 'var(--text-primary)' }}>{loopbackHost}</code> &mdash; that&rsquo;s expected.
+                      </li>
+                      <li>
+                        Copy the <strong style={{ color: 'var(--text-primary)' }}>full URL</strong> from that tab&rsquo;s address bar, paste it below, and close that tab.
+                      </li>
+                    </ol>
+                  </div>
+                </div>
+              </div>
+
+              <p className="sm:hidden text-[11px] leading-relaxed mb-3" style={{ color: 'var(--text-tertiary)' }}>
+                On iPhone: in that tab, tap the address bar, tap the address again, choose Select All, then Copy, and switch back here.
+              </p>
+
+              <label className="block mb-4">
+                <span className="block text-xs font-medium mb-1.5" style={{ color: 'var(--text-secondary)' }}>
+                  Redirect URL
+                </span>
+                <input
+                  autoFocus
+                  value={redirect}
+                  onChange={(e) => setRedirect(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter' && redirect.trim() && !busy) void finish(); }}
+                  type="url"
+                  placeholder={loopbackPlaceholder}
+                  className="w-full px-3 py-2.5 text-xs rounded-lg"
+                  style={{ fontFamily: 'var(--font-geist-mono), ui-monospace, monospace' }}
+                />
+              </label>
+
+              {error && <p className="text-xs mb-4" style={{ color: 'var(--red)' }}>{error}</p>}
+
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  onClick={() => { setError(''); setStep('email'); }}
+                  disabled={busy}
+                  className="text-xs py-2 disabled:opacity-50 transition-colors"
+                  style={{ color: 'var(--text-tertiary)' }}
+                  onMouseEnter={(e) => { e.currentTarget.style.color = 'var(--text-primary)'; }}
+                  onMouseLeave={(e) => { e.currentTarget.style.color = 'var(--text-tertiary)'; }}
+                >
+                  &larr; Back
+                </button>
+                <div className="flex gap-2">
+                  <button
+                    onClick={closeModal}
+                    disabled={busy}
+                    className="px-4 py-2.5 sm:py-2 rounded-lg text-xs font-medium transition-colors disabled:opacity-50"
+                    style={{ background: 'var(--bg-tertiary)', color: 'var(--text-secondary)', border: '1px solid var(--border-primary)' }}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    onClick={finish}
+                    disabled={!redirect.trim() || busy}
+                    className="px-4 py-2.5 sm:py-2 rounded-lg text-xs font-medium transition-colors disabled:opacity-50"
+                    style={{ background: 'var(--accent)', color: 'var(--text-inverse)' }}
+                  >
+                    {busy ? 'Connecting…' : 'Finish'}
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    </>,
+    document.body,
+  ) : null;
+
   return (
     <div className="mt-4 pt-3" style={{ borderTop: '1px solid var(--border-subtle)' }}>
       <div className="flex items-center justify-between gap-3">
         <span className="text-xs" style={muted}>Google account</span>
-        {info.readiness === 'ready' && step === 'idle' && smallBtn(
+        {info.readiness === 'ready' && smallBtn(
           !info.accounts.length ? 'Connect Google' : singleAccount ? 'Replace account' : 'Connect another',
           begin, false, !info.accounts.length,
         )}
@@ -190,53 +435,7 @@ export function GoogleConnect({ gatewayId, orgFetch, singleAccount = false }: { 
         </div>
       )}
 
-      {step === 'email' && (
-        <div className="mt-2">
-          <p className="text-[11px] mb-2" style={muted}>
-            Which Google account should your assistant use? Sign in to Google with the same account in the next tab.
-          </p>
-          <div className="flex flex-wrap sm:flex-nowrap gap-2">
-            <input
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Enter' && email.trim()) void openGoogle(); }}
-              type="email"
-              placeholder="you@company.com"
-              className="basis-full sm:basis-auto flex-1 min-w-0 px-2 py-2 sm:py-1.5 text-xs rounded-md"
-              style={input}
-            />
-            {smallBtn('Open Google sign-in', openGoogle, !email.trim(), true)}
-            {smallBtn('Cancel', () => setStep('idle'))}
-          </div>
-        </div>
-      )}
-
-      {step === 'paste' && (
-        <div className="mt-2">
-          <p className="text-[11px] mb-2" style={muted}>
-            Approve access in the Google tab. It then ends on a page that won’t load
-            (“This site can’t be reached”, address starting with <code>{singleAccount ? 'http://localhost' : 'http://127.0.0.1'}</code>).
-            That is expected: copy that tab’s full address and paste it here, then close the tab.
-          </p>
-          <p className="sm:hidden text-[11px] mb-2" style={muted}>
-            On iPhone: in that tab, tap the address bar, tap the address again, choose Select All, then Copy, and switch back to this tab.
-          </p>
-          <div className="flex flex-wrap sm:flex-nowrap gap-2">
-            <input
-              value={redirect}
-              onChange={(e) => setRedirect(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Enter' && redirect.trim()) void finish(); }}
-              placeholder={singleAccount ? 'http://localhost:1/?state=…&code=…' : 'http://127.0.0.1:…/oauth2/callback?state=…&code=…'}
-              className="basis-full sm:basis-auto flex-1 min-w-0 px-2 py-2 sm:py-1.5 text-xs font-mono rounded-md"
-              style={input}
-            />
-            {smallBtn('Finish', finish, !redirect.trim(), true)}
-            {smallBtn('Cancel', () => setStep('idle'))}
-          </div>
-        </div>
-      )}
-
-      {error && <p className="text-[11px] mt-2" style={{ color: 'var(--red)' }}>{error}</p>}
+      {modal}
     </div>
   );
 }
