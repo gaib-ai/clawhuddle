@@ -17,6 +17,14 @@ fi
 # (see clawhuddle-recover-lock). Nothing else has started on this state dir yet.
 clawhuddle-recover-lock || true
 
+# Chromium writes SingletonLock (<hostname>-<pid>) into the mounted browser
+# profile dir. On redeploy Docker assigns a new container hostname, so a lock
+# left by a previous container stops Chromium from starting ("Chromium profile
+# lock names another hostname"). Nothing else has started on this state dir yet.
+rm -f "$HOME"/.openclaw/browser/*/user-data/SingletonLock \
+      "$HOME"/.openclaw/browser/*/user-data/SingletonCookie \
+      "$HOME"/.openclaw/browser/*/user-data/SingletonSocket 2>/dev/null || true
+
 # Auto-fix legacy config keys (e.g. tools.web.search → plugins.entries.*.config.webSearch)
 openclaw doctor --fix 2>/dev/null || true
 

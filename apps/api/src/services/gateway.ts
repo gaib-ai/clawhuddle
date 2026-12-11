@@ -575,6 +575,52 @@ export function ensureGogEnv(ref: GatewayRef): void {
   console.log(`[gateway] gog keyring env added for ${refLabel(ref)} (${add.map((l) => l.split("=")[0]).join(", ")})`);
 }
 
+/**
+ * Before a stopped OpenClaw instance boots: remove stale Chromium Singleton*
+ * profile locks left by a previous container (Docker assigns a new container
+ * hostname on redeploy, which makes Chromium refuse to start with
+ * "Chromium profile lock names another hostname"). Checks every directory
+ * segment with lstat so agent-created symlinks are never followed; unlinkSync
+ * removes only the lock entry itself (which Chromium creates as a symlink).
+ */
+export function cleanStaleBrowserLocks(ref: GatewayRef): void {
+  const browserDir = path.join(getGatewayDir(ref), "browser");
+  const isRealDir = (p: string): boolean => {
+    try {
+      const st = fs.lstatSync(p);
+      return !st.isSymbolicLink() && st.isDirectory();
+    } catch {
+      return false;
+    }
+  };
+  if (!isRealDir(browserDir)) return;
+  let profiles: fs.Dirent[];
+  try {
+    profiles = fs.readdirSync(browserDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  const removed: string[] = [];
+  for (const entry of profiles) {
+    if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+    const userDataDir = path.join(browserDir, entry.name, "user-data");
+    if (!isRealDir(userDataDir)) continue;
+    for (const lockName of ["SingletonLock", "SingletonCookie", "SingletonSocket"]) {
+      const lockPath = path.join(userDataDir, lockName);
+      try {
+        fs.lstatSync(lockPath);
+        fs.unlinkSync(lockPath);
+        removed.push(`${entry.name}/${lockName}`);
+      } catch {
+        // absent or already gone
+      }
+    }
+  }
+  if (removed.length > 0) {
+    console.log(`[gateway] removed stale Chromium profile locks for ${refLabel(ref)}: ${removed.join(", ")}`);
+  }
+}
+
 function gogClientOutOfDate(ref: GatewayRef, client: string | null): boolean {
   return gogClientState(ref, client) === "pending";
 }
@@ -1438,6 +1484,7 @@ export async function deployGateway(orgId: string, gatewayId: string) {
 
   writeOpenClawConfig(g, configOptionsFor(g, auth));
   ensureGogEnv(g);
+  cleanStaleBrowserLocks(g);
 
   // Install skill directories (shared per user, copied into every instance)
   await installSkillsForUser(path.join(g.org_id, gatewayDirName(g.user_id, g.slot)), getMemberSkills(orgId, g.user_id));
@@ -1536,6 +1583,7 @@ export async function startGateway(orgId: string, gatewayId: string) {
   }
   await syncAuthBeforeBoot(g, container);
   ensureGogEnv(g);
+  cleanStaleBrowserLocks(g);
 
   await container.start();
   setGatewayState(g.id, { status: "deploying" });
@@ -1563,6 +1611,7 @@ export async function restartGateway(orgId: string, gatewayId: string) {
   }
   await syncAuthBeforeBoot(g, container);
   ensureGogEnv(g);
+  cleanStaleBrowserLocks(g);
 
   await container.start();
   setGatewayState(g.id, { status: "deploying" });
